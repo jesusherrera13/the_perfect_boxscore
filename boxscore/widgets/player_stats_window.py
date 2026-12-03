@@ -6,14 +6,15 @@
   Runs, Impulsadas, Anotadas) y la foto de tarjeta a la derecha.
 
 Sigue al bateador del turno activo del equipo y se actualiza sola con cada
-jugada. "Cambiar foto" / "Quitar foto" actúan sobre la foto de la vista
+jugada. Doble clic en la ventana oculta / muestra las opciones y los botones.
+"Cambiar foto" / "Quitar foto" actúan sobre la foto de la vista
 seleccionada (perfil en Juego, tarjeta en Temporada); se guardan con el partido.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QFont, QFontMetrics, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -122,7 +123,9 @@ class PlayerStatsWindow(QWidget):
         # --- Juego / Temporada ------------------------------------------------
         self.view_buttons = QButtonGroup(self)
         self.view_buttons.setExclusive(True)
-        view_row = QHBoxLayout()
+        self.view_bar = QWidget()
+        view_row = QHBoxLayout(self.view_bar)
+        view_row.setContentsMargins(0, 0, 0, 0)
         view_row.setSpacing(0)
         for view, text in ((GAME, "Juego"), (SEASON, "Temporada")):
             button = QPushButton(text, objectName="viewButton", checkable=True)
@@ -145,7 +148,9 @@ class PlayerStatsWindow(QWidget):
         self.remove_photo_button = QPushButton("Quitar foto", objectName="lineupAction")
         self.remove_photo_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.remove_photo_button.clicked.connect(lambda: self.set_photo(""))
-        photo_buttons = QHBoxLayout()
+        self.photo_bar = QWidget()
+        photo_buttons = QHBoxLayout(self.photo_bar)
+        photo_buttons.setContentsMargins(0, 0, 0, 0)
         photo_buttons.setSpacing(6)
         photo_buttons.addWidget(self.photo_button)
         photo_buttons.addWidget(self.remove_photo_button)
@@ -154,9 +159,13 @@ class PlayerStatsWindow(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 16)
         layout.setSpacing(10)
-        layout.addLayout(view_row)
+        layout.addWidget(self.view_bar)
         layout.addWidget(self.stack)
-        layout.addLayout(photo_buttons)
+        layout.addWidget(self.photo_bar)
+        # Doble clic en la ventana (también sobre la tabla): oculta / muestra las
+        # opciones Juego/Temporada y los botones de la foto (p. ej. para capturarla en OBS).
+        for widget in (self.table.viewport(), self.table.horizontalHeader().viewport()):
+            widget.installEventFilter(self)
         self.set_player(None)
         self._fit_view()
 
@@ -249,6 +258,31 @@ class PlayerStatsWindow(QWidget):
         return page
 
     # ------------------------------------------------------------------ API
+    @property
+    def controls_visible(self) -> bool:
+        return not self.view_bar.isHidden()
+
+    def toggle_controls(self) -> None:
+        """Oculta o muestra las opciones Juego/Temporada y los botones de la foto."""
+        visible = not self.controls_visible
+        self.view_bar.setVisible(visible)
+        self.photo_bar.setVisible(visible)
+        self._fit_view()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.toggle_controls()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt
+        if (event.type() == QEvent.Type.MouseButtonDblClick
+                and event.button() == Qt.MouseButton.LeftButton):
+            self.toggle_controls()
+            return True
+        return super().eventFilter(obj, event)
+
     def set_player(
         self, batter: Batter | None, line: BatterLine | None = None, info: str = "",
         team: str = "",

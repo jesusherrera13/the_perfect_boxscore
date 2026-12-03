@@ -698,3 +698,24 @@ def test_season_view_shows_tournament_stats(app, tmp_path, monkeypatch):
     window._last_pushed = None
     window.sync()
     assert calls == [1] and stats.season_values["g"].text() == "6"
+
+
+def test_double_click_hides_and_shows_view_options_and_photo_buttons(app):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    from PySide6.QtCore import Qt
+    from boxscore.widgets.lineup_table import STATS, stat_text
+    from boxscore.widgets.player_stats_window import PlayerStatsWindow
+    window = PlayerStatsWindow(STATS, stat_text)
+    window.set_player(Batter(name="Christian Monroy"))
+    window.show()
+    height = window.height()
+    QTest.mouseDClick(window, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+    assert window.view_bar.isHidden() and window.photo_bar.isHidden()
+    assert window.height() < height
+    QTest.mouseDClick(window.table.viewport(), Qt.MouseButton.LeftButton)   # sobre la tabla también
+    assert window.view_bar.isVisible() and window.photo_bar.isVisible()
+    window.set_view("season")
+    QTest.mouseDClick(window.season_name, Qt.MouseButton.LeftButton)        # sobre la tarjeta
+    assert window.view_bar.isHidden() and window.stack.currentIndex() == 1
+    window.close()
