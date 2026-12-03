@@ -173,6 +173,8 @@ class PlateAppearance:
             return n or "GO"
         if r in ("FO", "LO", "SF"):
             prefix = {"FO": "F", "LO": "L", "SF": "SF"}[r]
+            if n.startswith(prefix):  # anotación con la letra (como la guarda la web)
+                return n
             return f"{prefix}{n}" if n else r
         if r == "DP":
             return f"{n} DP" if n else "DP"

@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from boxscore.app_info import APP_NAME, APP_VERSION, SITE_URL, build_text
 from boxscore.ejp_api import ApiError, EjpClient, GameDetail
-from boxscore.ejp_sync import game_team, scorecard_payload
+from boxscore.ejp_sync import game_team, lineup_problems, scorecard_payload
 from boxscore.pdf_export import default_file_name, export_pdf
 from boxscore.scorecard import game_situation, pending_cell
 from boxscore.rosters import FILE_NAME as ROSTERS_FILE, RosterStore
@@ -281,7 +281,7 @@ class MainWindow(QMainWindow):
             self.selector.set_tournaments([])
             self._game_detail = None
             self._sync_timer.stop()
-            self.sync_label.clear()
+            self._set_sync_status("")
         else:
             # Lo que ya está en la computadora no se sube sólo por iniciar
             # sesión: se manda con el siguiente cambio.
@@ -353,7 +353,7 @@ class MainWindow(QMainWindow):
         self.save()
         self._sync_timer.stop()
         self._last_pushed = self._sync_body()  # lo que se cargó ya está en el sitio
-        self.sync_label.setText("Sincronizado con eljuegoperfecto.com")
+        self._set_sync_status("Sincronizado con eljuegoperfecto.com")
         loaded = len(detail.away.batting) + len(detail.home.batting)
         self.statusBar().showMessage(
             f"Partido cargado: {detail.info.label()}"
@@ -463,7 +463,7 @@ class MainWindow(QMainWindow):
 
     def _schedule_sync(self, *_) -> None:
         if self.client.session is not None and self._game_ref[1] is not None:
-            self.sync_label.setText("Cambios por enviar…")
+            self._set_sync_status("Cambios por enviar…")
             self._sync_timer.start()
 
     def sync(self) -> None:
@@ -475,13 +475,17 @@ class MainWindow(QMainWindow):
         body = self._sync_body()
         if body is None or body == self._last_pushed:
             if body is not None and not self._sync_busy:
-                self.sync_label.setText(self._synced_text())
+                self._set_sync_status(self._synced_text())
+            return
+        problems = lineup_problems(self.away, self.home)
+        if problems:  # el servidor rechazaría todo el envío: se avisa sin mandarlo
+            self._set_sync_status("No se sincronizó: " + " ".join(problems), error=True)
             return
         if self._sync_busy:  # al terminar el envío en curso se manda de nuevo
             self._sync_again = True
             return
         self._sync_busy = True
-        self.sync_label.setText("Enviando a eljuegoperfecto.com…")
+        self._set_sync_status("Enviando a eljuegoperfecto.com…")
         payload = json.loads(body)
 
         def job() -> None:
@@ -500,6 +504,12 @@ class MainWindow(QMainWindow):
 
         self._sync_runner(job)
 
+    def _set_sync_status(self, text: str, error: bool = False) -> None:
+        """Estado de la sincronización abajo a la derecha (en rojo si falló)."""
+        self.sync_label.setText(f"⚠ {text}" if error else text)
+        self.sync_label.setToolTip(text if error else "")
+        self.sync_label.setStyleSheet("color: #ff6b6b; font-weight: bold;" if error else "")
+
     @staticmethod
     def _synced_text() -> str:
         return f"Sincronizado con eljuegoperfecto.com {time.strftime('%H:%M:%S')}"
@@ -507,9 +517,7 @@ class MainWindow(QMainWindow):
     def _on_sync_done(self, game_id: int, body: str, detail, error: str) -> None:
         self._sync_busy = False
         if error:
-            self.sync_label.setText("⚠ No se sincronizó")
-            self.sync_label.setToolTip(error)
-            self.statusBar().showMessage(f"eljuegoperfecto.com: {error}", 15000)
+            self._set_sync_status(f"No se sincronizó: {error}", error=True)
             if self.client.session is None:  # la sesión expiró
                 self._sync_again = False
                 self._set_logged_in(False)
@@ -517,8 +525,7 @@ class MainWindow(QMainWindow):
         elif game_id == self._game_ref[1]:
             self._last_pushed = body
             self._game_detail = detail
-            self.sync_label.setText(self._synced_text())
-            self.sync_label.setToolTip("")
+            self._set_sync_status(self._synced_text())
         again, self._sync_again = self._sync_again, False
         if again:
             self.sync()

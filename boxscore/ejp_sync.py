@@ -197,6 +197,25 @@ def team_batting(team: TeamGame, team_id: int) -> list[dict]:
     return lines
 
 
+def lineup_problems(*teams: TeamGame) -> list[str]:
+    """Lo que el servidor rechazaría del lineup: el mismo jugador del roster en
+    dos renglones del equipo (todo el envío se rechaza)."""
+    problems = []
+    for team in teams:
+        seen: dict[int, list[int]] = {}
+        names: dict[int, str] = {}
+        for slot_idx, _sub, batter in team_rows(team):
+            if batter.player_id is not None:
+                seen.setdefault(batter.player_id, []).append(slot_idx + 1)
+                names.setdefault(batter.player_id, cap_name(batter.name).strip() or "Un jugador")
+        for player_id, slots in seen.items():
+            if len(slots) > 1:
+                turns = " y ".join(str(s) for s in slots)
+                problems.append(f"{names[player_id]} está {len(slots)} veces en el lineup de "
+                                f"{team.name} (turnos {turns}).")
+    return problems
+
+
 def scorecard_payload(away: TeamGame, home: TeamGame) -> dict:
     """Cuerpo de ``PUT /api/boxscore/games/{id}``.
 

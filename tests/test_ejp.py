@@ -476,3 +476,23 @@ def test_sync_explains_when_site_lacks_save_endpoint(app, tmp_path, monkeypatch)
     window.away.lineup[2][0].name = "Otro"
     window.sync()
     assert "todavía no acepta cambios" in window.sync_label.toolTip()
+
+
+def test_duplicate_player_is_reported_without_sending(app, tmp_path, monkeypatch):
+    window, _ = logged_window(tmp_path, monkeypatch)
+    window._sync_runner = lambda job: job()
+    window.select_tournament(1)
+    window.select_game(9)
+    window.client.save_game = lambda *a: pytest.fail("no debe enviar con un jugador repetido")
+    third = window.away.lineup[2][0]
+    third.name, third.player_id = "Jesús Herrera", 1      # ya está en el turno 1
+    window.sync()
+    text = window.sync_label.text()
+    assert "Jesús Herrera está 2 veces en el lineup de Venados (turnos 1 y 3)" in text
+    assert "ff6b6b" in window.sync_label.styleSheet()
+
+
+def test_label_keeps_notation_saved_with_letter():
+    assert PlateAppearance(result="FO", notation="F9").label() == "F9"
+    assert PlateAppearance(result="FO", notation="9").label() == "F9"
+    assert PlateAppearance(result="LO", notation="L5").label() == "L5"
