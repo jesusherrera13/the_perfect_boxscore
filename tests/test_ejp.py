@@ -7,6 +7,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PySide6.QtCore import QEvent
+from PySide6.QtGui import QFocusEvent
 from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
 
 from boxscore.ejp_api import (
@@ -19,7 +21,9 @@ from boxscore.ejp_api import (
     TeamInfo,
     Tournament,
 )
-from boxscore.main_window import MainWindow, game_team
+from boxscore.ejp_sync import game_team, scorecard_payload
+from boxscore.main_window import MainWindow
+from boxscore.models import Batter, PlateAppearance, TeamGame
 from boxscore.rosters import RosterStore
 from boxscore.storage import GameStorage
 
@@ -281,3 +285,164 @@ def test_roster_completer_fills_name_position_and_id(app):
 
     name_edit.setText("Otro Jugador")  # escrito a mano: ya no es el del roster
     assert batter.player_id is None
+
+
+def name_edit_of(table, row):
+    return table.cellWidget(row, 0).findChild(QLineEdit)
+
+
+def test_player_already_in_lineup_is_not_offered_nor_accepted(app):
+    window = MainWindow()
+    window.rosters.update(77, "Visitante", [RosterPlayer(1, "Carlos Acuña", "7", "2B"),
+                                            RosterPlayer(2, "Iván Barret", "10", "SS")])
+    window._apply_rosters()
+    table = window.away_table
+    first, second = name_edit_of(table, 0), name_edit_of(table, 1)
+
+    first.completer().activated[str].emit("#7 Carlos Acuña (2B)")
+    QApplication.processEvents()
+    assert window.away.lineup[0][0].player_id == 1
+
+    # El 2.º turno ya no ofrece a Acuña (el 1.º sí se sigue ofreciendo a sí mismo).
+    assert table.available_roster(window.away.lineup[1][0]) == [RosterPlayer(2, "Iván Barret", "10", "SS")]
+    QApplication.sendEvent(second, QFocusEvent(QEvent.Type.FocusIn))  # entra al campo
+    assert second.completer().model().stringList() == ["#10 Iván Barret (SS)"]
+    assert [p.player_id for p in table.available_roster(window.away.lineup[0][0])] == [1, 2]
+
+    # Aunque llegue la selección (o se escriba el nombre a mano), se rechaza.
+    second.completer().activated[str].emit("#7 Carlos Acuña (2B)")
+    QApplication.processEvents()
+    assert (second.text(), window.away.lineup[1][0].player_id) == ("", None)
+    second.setText("carlos acuña")
+    second.editingFinished.emit()
+    assert second.text() == "" and window.away.lineup[1][0].name == ""
+
+    # Un sustituto tampoco puede ser alguien que ya está en el lineup.
+    window.away.lineup[2].append(Batter())
+    table.rebuild()
+    sub = window.away.lineup[2][1]
+    assert all(p.player_id != 1 for p in table.available_roster(sub))
+
+
+# ------------------------------------------------- sincronización con el sitio
+def _sync_team():
+    """Turno 1: titular con K, sencillo con corredor emergente (3a) y 1B en la 2a;
+    turno 2: vacío; turno 3: DP en la 2a con el turno 1 como otro out."""
+    team = TeamGame(name="Venados", team_id=10)
+    starter = team.lineup[0][0]
+    starter.name, starter.player_id, starter.position = "Jesús Herrera", 1, "2B"
+    starter.plays[1] = PlateAppearance(result="K", notation="")
+    starter.plays[2] = PlateAppearance(result="1B", notation="9", reached=1, dp_notation="6-4")
+    single = PlateAppearance(result="1B", notation="8", reached=4, stolen_bases={2})
+    single.set_pinch_runner(1, 1)
+    starter.plays[3] = single
+    team.lineup[0].append(Batter(name="corredor veloz", entered_inning=3))
+    third = team.lineup[2][0]
+    third.name, third.player_id = "Luis Franco", 2
+    third.plays[2] = PlateAppearance(result="DP", notation="4-3", dp_runner=0)
+    return team
+
+
+def test_scorecard_payload_rows_codes_runner_and_dp():
+    away, home = _sync_team(), TeamGame(name="Tomateros", team_id=20)
+    payload = scorecard_payload(away, home)
+    lines = payload["batting"]
+    assert [(l["player_id"], l["placeholder"], l["is_substitute"]) for l in lines] == [
+        (1, None, False), (None, "Corredor Veloz", True), (None, "Bateador 2", False),
+        (2, None, False)]
+    assert lines[1]["entered_inning"] == 3
+    plays = {p["inning"]: p for p in lines[0]["plate_appearances"]}
+    assert plays[1]["result"] == "KS"                       # K -> KS
+    assert (plays[3]["runner_order"], plays[3]["runner_base"]) == (2, 1)
+    assert plays[3]["stolen_bases"] == [2] and plays[3]["scored"]
+    dp = lines[3]["plate_appearances"][0]
+    assert (dp["result"], dp["dp_runner_order"]) == ("DP", 1)
+    assert payload["away_score"] == 1 and payload["home_hits"] == 0
+    assert all(l["team_id"] == 10 for l in lines)
+
+
+def _as_server(payload, team_id):
+    """Lo que regresa GET /games/{id} para lo enviado (misma lógica que el servidor)."""
+    batting, slot, subs = [], 0, {}
+    for row, line in enumerate((l for l in payload["batting"] if l["team_id"] == team_id), 1):
+        is_sub = line["is_substitute"] and slot > 0
+        if not is_sub:
+            slot += 1
+        sub = subs[slot] = subs.get(slot, 0) + 1 if is_sub else 0
+        plays = []
+        for pa in line["plate_appearances"]:
+            pa = dict(pa, stolen_bases=",".join(map(str, pa["stolen_bases"])))
+            plays.append(pa)
+        batting.append({"player_id": line["player_id"], "name": line["placeholder"] or "Jugador",
+                        "row": row, "batting_order": slot, "sub_order": sub if is_sub else 0,
+                        "entered_inning": line["entered_inning"], "position": line["position"],
+                        "plays": plays})
+    return batting
+
+
+def test_payload_roundtrip_keeps_pinch_runner_and_dp():
+    away = _sync_team()
+    payload = scorecard_payload(away, TeamGame(name="Tomateros", team_id=20))
+    data = dict(GAME_JSON, away=dict(GAME_JSON["away"], batting=_as_server(payload, 10)))
+    team = game_team(GameDetail.from_dict(data).away)
+    single = team.lineup[0][0].plays[3]
+    assert (single.pinch_runner, single.pinch_base) == (1, 1)
+    assert team.lineup[2][0].plays[2].dp_runner == 0
+    assert team.lineup[1][0].name == "Bateador 2"
+    # Vuelve a dar el mismo cuerpo (no hay envíos de más tras cargar).
+    again = scorecard_payload(team, TeamGame(name="Tomateros", team_id=20))
+    assert [l["plate_appearances"] for l in again["batting"]] == \
+        [l["plate_appearances"] for l in payload["batting"]]
+
+
+def test_window_pushes_changes_only_when_they_change(app, tmp_path, monkeypatch):
+    window, _ = logged_window(tmp_path, monkeypatch)
+    pushed = []
+    window.client.save_game = lambda game_id, body: (pushed.append((game_id, body)),
+                                                     GameDetail.from_dict(GAME_JSON))[1]
+    window._sync_runner = lambda job: job()
+    window.select_tournament(1)
+    window.select_game(9)
+    window.sync()
+    assert pushed == []                                # lo cargado ya está en el sitio
+
+    window.away.lineup[2][0].name = "Nuevo Bateador"
+    window.away_table.data_changed.emit()
+    assert window._sync_timer.isActive()
+    window.sync()
+    assert len(pushed) == 1 and pushed[0][0] == 9
+    names = [l["placeholder"] for l in pushed[0][1]["batting"] if l["team_id"] == 10]
+    assert "Nuevo Bateador" in names
+    assert window.sync_label.text().startswith("Sincronizado")
+    window.sync()
+    assert len(pushed) == 1                            # sin cambios, no se reenvía
+
+
+def test_window_shows_sync_error_and_retries_on_next_change(app, tmp_path, monkeypatch):
+    window, _ = logged_window(tmp_path, monkeypatch)
+    window._sync_runner = lambda job: job()
+    window.select_tournament(1)
+    window.select_game(9)
+
+    def fail(game_id, body):
+        raise ApiError("Un jugador aparece más de una vez en el lineup.")
+    window.client.save_game = fail
+    window.away.lineup[2][0].name = "Otro"
+    window.sync()
+    assert "No se sincronizó" in window.sync_label.text()
+    assert "más de una vez" in window.sync_label.toolTip()
+
+    pushed = []
+    window.client.save_game = lambda game_id, body: pushed.append(body) or None
+    window.sync()                                      # el cambio sigue pendiente
+    assert len(pushed) == 1
+
+
+def test_no_sync_without_session_or_site_game(app, tmp_path, monkeypatch):
+    window = MainWindow(GameStorage(tmp_path / "partido.json"), client=FakeClient())
+    window.client.save_game = lambda *a: pytest.fail("no debe enviar")
+    window._sync_runner = lambda job: job()
+    window.away.lineup[0][0].name = "Sin sesión"
+    window.away_table.data_changed.emit()
+    assert not window._sync_timer.isActive()
+    window.sync()

@@ -1,0 +1,190 @@
+"""Conversión del scorecard entre The Perfect Boxscore y eljuegoperfecto.com.
+
+En el servidor cada equipo es una lista de renglones (``batting_order`` 1..n,
+los cambios cuentan) con ``is_substitute``; en la app, 9 turnos con su titular
+y sus sustitutos. El corredor emergente y el otro out del DP se refieren a un
+renglón en el servidor y a un turno / sustituto en la app.
+"""
+from __future__ import annotations
+
+from boxscore.ejp_api import SERVER_RESULTS, GameSide
+from boxscore.models import (
+    HITS,
+    INNINGS,
+    ON_BASE,
+    OTHER,
+    OUTS,
+    Batter,
+    PlateAppearance,
+    TeamGame,
+)
+from boxscore.scorecard import batter_line, compute_innings
+from boxscore.widgets.uppercase import cap_name
+
+KNOWN_RESULTS = set(HITS) | set(ON_BASE) | set(OUTS) | set(OTHER)
+APP_TO_SERVER = {app: server for server, app in SERVER_RESULTS.items()}
+PLACEHOLDER_MAX = 40  # game_batting_lines.placeholder
+# Posiciones que acepta el servidor (BoxscoreController::POSITIONS).
+SERVER_POSITIONS = {"P", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH", "PH", "PR"}
+
+
+# ------------------------------------------------------- servidor -> app
+def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
+    """Equipo del partido del servidor con su lineup (titulares por turno al
+    bat y sus sustitutos) y las jugadas ya capturadas; los turnos sin dato
+    quedan vacíos."""
+    team = TeamGame(name=side.team.name, team_id=side.team.id, errors=errors or 0)
+    where: dict[int, tuple[int, int]] = {}  # renglón del servidor -> (turno, sustituto)
+    placed: list[tuple[Batter, list]] = []
+    for line in side.batting:
+        order = line.batting_order
+        if order is None or not 1 <= order <= len(team.lineup):
+            continue
+        batter = Batter(name=line.name, position=line.position, player_id=line.player_id,
+                        entered_inning=line.entered_inning if line.sub_order else None)
+        slot = team.lineup[order - 1]
+        if line.sub_order == 0 and not slot[0].name and slot[0].player_id is None:
+            slot[0] = batter
+            index = 0
+        else:
+            slot.append(batter)
+            index = len(slot) - 1
+        if line.row is not None:
+            where[line.row] = (order - 1, index)
+        placed.append((batter, line.plays))
+
+    for batter, plays in placed:
+        slot_idx = next(i for i, s in enumerate(team.lineup) if any(b is batter for b in s))
+        for info in plays:
+            # El scorecard guarda un turno por entrada (el primero si bateó dos veces).
+            if info.result not in KNOWN_RESULTS or info.inning in batter.plays:
+                continue
+            picked_off = info.out_on_base and info.out_type == "PK"
+            play = PlateAppearance(
+                result=info.result, notation=info.notation, rbi=info.rbi,
+                reached=4 if info.scored else min(info.bases, 4),
+                out_on_base=info.out_on_base, picked_off=picked_off,
+                pickoff_notation=info.out_notation if picked_off else "",
+                tag_out_notation=(info.out_notation if info.out_on_base and info.out_type == "PC"
+                                  else ""),
+                stolen_bases=set(info.stolen_bases), dp_notation=info.dp_notation)
+            if info.result == "DP" and info.dp_runner_order in where:
+                play.dp_runner = where[info.dp_runner_order][0]
+            runner = where.get(info.runner_order) if info.runner_order else None
+            if runner is not None and runner[0] == slot_idx and runner[1] > 0:
+                play.pinch_runner, play.pinch_base = runner[1], info.runner_base
+                play.fix_pinch_runner()
+            batter.plays[info.inning] = play
+    return team
+
+
+# ------------------------------------------------------- app -> servidor
+def _has_data(batter: Batter) -> bool:
+    return bool(batter.name.strip() or batter.player_id is not None
+                or any(p.is_set for p in batter.plays.values()))
+
+
+def team_rows(team: TeamGame) -> list[tuple[int, int, Batter]]:
+    """Renglones que se mandan al servidor: (turno, sustituto, bateador).
+
+    Los turnos van hasta el último con datos (un titular vacío antes de ese
+    turno va como provisional, para no recorrer el orden); los sustitutos,
+    sólo si tienen datos."""
+    last = max((i for i, slot in enumerate(team.lineup) if any(_has_data(b) for b in slot)),
+               default=-1)
+    rows = []
+    for slot_idx, slot in enumerate(team.lineup[: last + 1]):
+        rows.append((slot_idx, 0, slot[0]))
+        rows += [(slot_idx, i, b) for i, b in enumerate(slot[1:], start=1) if _has_data(b)]
+    return rows
+
+
+def _placeholder(batter: Batter, slot: int, sub: int) -> str:
+    name = cap_name(batter.name).strip()
+    if name:
+        return name[:PLACEHOLDER_MAX]
+    return f"Bateador {slot + 1}" if sub == 0 else f"Cambio {slot + 1}-{sub}"
+
+
+def _entered_inning(batter: Batter) -> int | None:
+    """Entrada del cambio; si no se indicó y ya tiene jugadas, la de la primera
+    (el servidor la pide para un sustituto con turnos)."""
+    if batter.entered_inning is not None:
+        return batter.entered_inning
+    innings = [i for i, p in batter.plays.items() if p.is_set]
+    return min(innings) if innings else None
+
+
+def team_batting(team: TeamGame, team_id: int) -> list[dict]:
+    """Lineup y jugadas de un equipo en el formato del servidor."""
+    rows = team_rows(team)
+    row_of = {id(b): n for n, (_, _, b) in enumerate(rows, start=1)}
+    states = compute_innings(team)
+    lines = []
+    for slot_idx, sub_idx, batter in rows:
+        appearances = []
+        for inning, play in sorted(batter.plays.items()):
+            if not play.is_set or inning > INNINGS:
+                continue
+            out_type = ("PK" if play.picked_off else "PC" if play.tag_out_notation else None) \
+                if play.out_on_base else None
+            appearance = {
+                "inning": inning,
+                "result": APP_TO_SERVER.get(play.result, play.result),
+                "notation": play.notation or None,
+                "rbi": max(play.rbi, 1) if play.result == "HR" else play.rbi,
+                "bases": play.reached,
+                "scored": play.reached == 4 and not play.out_on_base,
+                "out_on_base": play.out_on_base,
+                "out_type": out_type,
+                "out_notation": (play.pickoff_notation if play.picked_off
+                                 else play.tag_out_notation) or None,
+                "stolen_bases": sorted(play.stolen_bases),
+                "dp_notation": play.dp_notation or None,
+                "dp_runner_order": None,
+                "runner_order": None,
+                "runner_base": None,
+            }
+            if play.result == "DP" and play.dp_runner is not None \
+                    and 0 <= play.dp_runner < len(team.lineup):
+                runner = team.active_batter(play.dp_runner, inning)
+                runner_play = runner.plays.get(inning)
+                pinch = team.pinch_runner_of(play.dp_runner, runner_play) if runner_play else None
+                appearance["dp_runner_order"] = row_of.get(id(pinch or runner))
+            pinch = team.pinch_runner_of(slot_idx, play)
+            if pinch is not None and id(pinch) in row_of:
+                appearance["runner_order"] = row_of[id(pinch)]
+                appearance["runner_base"] = play.pinch_base
+            appearances.append(appearance)
+        line = {
+            "team_id": team_id,
+            "player_id": batter.player_id,
+            "placeholder": None if batter.player_id is not None
+            else _placeholder(batter, slot_idx, sub_idx),
+            "position": batter.position if batter.position in SERVER_POSITIONS else None,
+            "is_substitute": sub_idx > 0,
+            "entered_inning": _entered_inning(batter) if sub_idx > 0 else None,
+            "lob": batter_line(batter, states, team).lob,
+            "plate_appearances": appearances,
+        }
+        lines.append(line)
+    return lines
+
+
+def scorecard_payload(away: TeamGame, home: TeamGame) -> dict:
+    """Cuerpo de ``PUT /api/boxscore/games/{id}``.
+
+    El servidor recalcula R, H y la línea por entrada a partir de las jugadas
+    (como en la captura Scorecard de la web); los totales van porque los pide
+    su validación."""
+    if away.team_id is None or home.team_id is None:
+        raise ValueError("El partido no está ligado a eljuegoperfecto.com")
+    payload: dict = {"innings": INNINGS}
+    for key, team in (("away", away), ("home", home)):
+        states = compute_innings(team)
+        payload[f"{key}_score"] = sum(st.runs for st in states)
+        payload[f"{key}_hits"] = sum(st.hits for st in states)
+        payload[f"{key}_errors"] = team.errors
+        payload[f"{key}_lob"] = sum(st.lob for st in states)
+    payload["batting"] = team_batting(away, away.team_id) + team_batting(home, home.team_id)
+    return payload

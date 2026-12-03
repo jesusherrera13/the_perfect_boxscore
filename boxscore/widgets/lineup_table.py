@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from PySide6.QtCore import QSize, QStringListModel, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, QStringListModel, QTimer, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QToolTip,
     QWidget,
 )
 from shiboken6 import isValid
@@ -128,6 +129,19 @@ class TeamLine:
     runs: int
     hits: int
     lob: int
+
+
+class _FocusRefresh(QObject):
+    """Llama ``callback`` cada vez que el campo recibe el foco."""
+
+    def __init__(self, parent: QObject, callback: Callable[[], None]):
+        super().__init__(parent)
+        self.callback = callback
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.FocusIn:
+            self.callback()
+        return False
 
 
 class LineupTable(QTableWidget):
@@ -282,21 +296,57 @@ class LineupTable(QTableWidget):
         self.roster = list(players)
         self.rebuild()
 
+    def in_lineup(self, player: RosterPlayer, except_batter: Batter | None = None) -> Batter | None:
+        """Bateador del lineup (titular o sustituto) que ya es ``player``, sin
+        contar a ``except_batter``. Se reconoce por su id del servidor o, si se
+        capturó a mano, por el nombre."""
+        wanted = cap_name(player.name).casefold()
+        for b in self.team.batters():
+            if b is except_batter:
+                continue
+            if b.player_id == player.player_id or (
+                    b.player_id is None and wanted and cap_name(b.name).casefold() == wanted):
+                return b
+        return None
+
+    def available_roster(self, batter: Batter) -> list[RosterPlayer]:
+        """Jugadores del roster que ``batter`` puede ser: los que no están ya en
+        el lineup (él mismo sí cuenta como disponible)."""
+        return [p for p in self.roster if self.in_lineup(p, batter) is None]
+
     def _attach_roster(self, name: QLineEdit, pos: QComboBox, batter: Batter) -> None:
         """Autocompletado con el roster: al escoger un jugador se ponen su
-        nombre, su posición (si el turno no tenía) y su id del servidor."""
-        labels = [p.label() for p in self.roster]
-        completer = QCompleter(QStringListModel(labels, name), name)
+        nombre, su posición (si el turno no tenía) y su id del servidor.
+        No se ofrecen (ni se aceptan) los jugadores que ya están en el lineup."""
+        model = QStringListModel(name)
+        completer = QCompleter(model, name)
         completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         completer.setFilterMode(Qt.MatchFlag.MatchContains)
         completer.setMaxVisibleItems(12)
         name.setCompleter(completer)
         name.setToolTip("Escribe para buscar en el roster del equipo")
-        by_label = dict(zip(labels, self.roster))
+
+        def refresh() -> None:  # el lineup cambia al capturar los otros turnos
+            model.setStringList([p.label() for p in self.available_roster(batter)])
+
+        refresh()
+        name.installEventFilter(_FocusRefresh(name, refresh))
+
+        def reject(player: RosterPlayer, holder: Batter) -> None:
+            slot = self.slot_of(holder)
+            where = f"en el turno {slot + 1}" if slot is not None else "en el lineup"
+            name.setText("")
+            batter.player_id = None
+            QToolTip.showText(name.mapToGlobal(name.rect().bottomLeft()),
+                              f"{cap_name(player.name)} ya está {where}.", name)
 
         def chosen(label: str) -> None:
-            player = by_label.get(label)
+            player = next((p for p in self.roster if p.label() == label), None)
             if player is None or not isValid(name):
+                return
+            holder = self.in_lineup(player, batter)
+            if holder is not None:
+                reject(player, holder)
                 return
             # QCompleter escribe la etiqueta completa: se cambia por el nombre.
             name.setText(cap_name(player.name))
@@ -305,8 +355,23 @@ class LineupTable(QTableWidget):
             if player.position in POSITIONS and not batter.position:
                 pos.setCurrentText(player.position)
             self.data_changed.emit()
+            refresh()
+
+        def typed() -> None:
+            """Escribir a mano el nombre de un jugador del roster que ya está
+            en el lineup tampoco se permite."""
+            text = cap_name(name.text()).casefold()
+            if not text or not isValid(name):
+                return
+            for player in self.roster:
+                if cap_name(player.name).casefold() == text:
+                    holder = self.in_lineup(player, batter)
+                    if holder is not None:
+                        reject(player, holder)
+                    return
 
         completer.activated[str].connect(lambda label: QTimer.singleShot(0, lambda: chosen(label)))
+        name.editingFinished.connect(typed)
 
     def _roster_player(self, player_id: int | None) -> RosterPlayer | None:
         return next((p for p in self.roster if p.player_id == player_id), None)

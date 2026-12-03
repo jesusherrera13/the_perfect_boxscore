@@ -137,16 +137,23 @@ class PlayInfo:
     out_notation: str = ""
     stolen_bases: set[int] = field(default_factory=set)
     dp_notation: str = ""
+    # Renglones (``BattingLine.row``) del otro out del DP y del corredor emergente.
+    dp_runner_order: int | None = None
+    runner_order: int | None = None
+    runner_base: int = 0
 
     @classmethod
     def from_dict(cls, d: dict) -> PlayInfo:
+        def opt(key):
+            return None if d.get(key) is None else int(d[key])
         result = str(d.get("result") or "")
         steals = {int(c) for c in str(d.get("stolen_bases") or "") if c in "234"}
         return cls(int(d["inning"]), SERVER_RESULTS.get(result, result),
                    str(d.get("notation") or ""), int(d.get("rbi") or 0), int(d.get("bases") or 0),
                    bool(d.get("scored")), bool(d.get("out_on_base")), int(d.get("sequence") or 1),
                    str(d.get("out_type") or ""), str(d.get("out_notation") or ""), steals,
-                   str(d.get("dp_notation") or ""))
+                   str(d.get("dp_notation") or ""), opt("dp_runner_order"), opt("runner_order"),
+                   int(d.get("runner_base") or 0))
 
 
 @dataclass
@@ -163,6 +170,7 @@ class BattingLine:
     stats: dict[str, int] = field(default_factory=dict)
     entered_inning: int | None = None
     plays: list[PlayInfo] = field(default_factory=list)
+    row: int | None = None  # renglón en el servidor (1.., los cambios cuentan)
 
     @classmethod
     def from_dict(cls, d: dict) -> BattingLine:
@@ -173,7 +181,8 @@ class BattingLine:
                    str(d.get("position") or ""),
                    {k: int(d.get(k) or 0) for k in STAT_KEYS},
                    None if entered is None else int(entered),
-                   [PlayInfo.from_dict(p) for p in d.get("plays", [])])
+                   [PlayInfo.from_dict(p) for p in d.get("plays", [])],
+                   None if d.get("row") is None else int(d["row"]))
 
 
 @dataclass
@@ -300,3 +309,8 @@ class EjpClient:
 
     def game(self, game_id: int) -> GameDetail:
         return GameDetail.from_dict(self._request("GET", f"/boxscore/games/{int(game_id)}")["data"])
+
+    def save_game(self, game_id: int, payload: dict) -> GameDetail:
+        """Guarda el scorecard (ver ``boxscore.ejp_sync.scorecard_payload``)."""
+        data = self._request("PUT", f"/boxscore/games/{int(game_id)}", payload)
+        return GameDetail.from_dict(data["data"])

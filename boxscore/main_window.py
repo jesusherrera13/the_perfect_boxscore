@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
+import threading
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QObject, QPoint, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMessageBox,
     QSizePolicy,
@@ -19,8 +23,8 @@ from PySide6.QtWidgets import (
 )
 
 from boxscore.app_info import APP_NAME, APP_VERSION, SITE_URL, build_text
-from boxscore.ejp_api import ApiError, EjpClient, GameDetail, GameSide
-from boxscore.models import HITS, ON_BASE, OTHER, OUTS, Batter, PlateAppearance, TeamGame
+from boxscore.ejp_api import ApiError, EjpClient, GameDetail
+from boxscore.ejp_sync import game_team, scorecard_payload
 from boxscore.pdf_export import default_file_name, export_pdf
 from boxscore.scorecard import game_situation, pending_cell
 from boxscore.rosters import FILE_NAME as ROSTERS_FILE, RosterStore
@@ -37,9 +41,14 @@ AWAY_TAB, HOME_TAB = 0, 1
 
 
 SAVE_DELAY_MS = 300  # agrupa ráfagas de cambios en una sola escritura
+SYNC_DELAY_MS = 1500  # y en un solo envío a eljuegoperfecto.com
 
 
 class MainWindow(QMainWindow):
+    # Resultado de un envío a eljuegoperfecto.com (hilo de red -> ventana):
+    # (id del partido, cuerpo enviado en JSON, GameDetail devuelto o None, error).
+    _sync_done = Signal(int, str, object, str)
+
     def __init__(self, storage: GameStorage | None = None, client: EjpClient | None = None,
                  rosters: RosterStore | None = None) -> None:
         """``storage`` = dónde se guarda el partido (None = sin persistencia).
@@ -76,6 +85,18 @@ class MainWindow(QMainWindow):
             prefix="perfect_boxscore_", ignore_cleanup_errors=True)
         self._save_timer = QTimer(self, singleShot=True, interval=SAVE_DELAY_MS)
         self._save_timer.timeout.connect(self.save)
+        # Sincronización con eljuegoperfecto.com: con sesión y un partido del
+        # sitio, cada cambio de jugadores o jugadas se manda (agrupado) en un
+        # hilo aparte; sólo si cambió algo desde el último envío.
+        self._sync_timer = QTimer(self, singleShot=True, interval=SYNC_DELAY_MS)
+        self._sync_timer.timeout.connect(self.sync)
+        self._last_pushed: str | None = None  # cuerpo del último envío (o del partido cargado)
+        self._sync_busy = False
+        self._sync_again = False
+        self._sync_runner = lambda job: threading.Thread(target=job, daemon=True).start()
+        self._sync_done.connect(self._on_sync_done)
+        self.sync_label = QLabel(objectName="syncLabel")
+        self.statusBar().addPermanentWidget(self.sync_label)
         # Fila 1: datos del juego (equipos, exportar, OBS).
         # Fila 2: pestañas de los equipos con su scorecard | captura de la jugada.
         self.scorecard = ScorecardWindow(embedded=True)
@@ -214,6 +235,11 @@ class MainWindow(QMainWindow):
             self.header.team_name_changed.connect(self._schedule_save)
             self.header.errors_changed.connect(self._schedule_save)
             self.header.team_color_changed.connect(self._schedule_save)
+        for table in (self.away_table, self.home_table):
+            table.stats_changed.connect(self._schedule_sync)
+            table.data_changed.connect(self._schedule_sync)
+        self.header.team_name_changed.connect(self._schedule_sync)
+        self.header.errors_changed.connect(self._schedule_sync)
 
     # ------------------------------------------------- eljuegoperfecto.com
     def _update_title(self) -> None:
@@ -254,6 +280,12 @@ class MainWindow(QMainWindow):
         if not logged:
             self.selector.set_tournaments([])
             self._game_detail = None
+            self._sync_timer.stop()
+            self.sync_label.clear()
+        else:
+            # Lo que ya está en la computadora no se sube sólo por iniciar
+            # sesión: se manda con el siguiente cambio.
+            self._last_pushed = self._sync_body()
         self._update_title()
 
     def load_tournaments(self) -> None:
@@ -319,6 +351,9 @@ class MainWindow(QMainWindow):
         self._build(saved)
         self.selector.select_game(detail.info.id)
         self.save()
+        self._sync_timer.stop()
+        self._last_pushed = self._sync_body()  # lo que se cargó ya está en el sitio
+        self.sync_label.setText("Sincronizado con eljuegoperfecto.com")
         loaded = len(detail.away.batting) + len(detail.home.batting)
         self.statusBar().showMessage(
             f"Partido cargado: {detail.info.label()}"
@@ -413,6 +448,86 @@ class MainWindow(QMainWindow):
             self.storage.save(self.snapshot())
         except OSError as exc:
             self.statusBar().showMessage(f"No se pudo guardar el partido: {exc}", 8000)
+
+    # ------------------------------------------- sincronización con el sitio
+    def _sync_body(self) -> str | None:
+        """Scorecard en el formato del servidor (JSON), o None si el partido
+        no es de eljuegoperfecto.com."""
+        if self._game_ref[1] is None:
+            return None
+        try:
+            payload = scorecard_payload(self.away, self.home)
+        except ValueError:
+            return None
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+    def _schedule_sync(self, *_) -> None:
+        if self.client.session is not None and self._game_ref[1] is not None:
+            self.sync_label.setText("Cambios por enviar…")
+            self._sync_timer.start()
+
+    def sync(self) -> None:
+        """Manda el lineup y las jugadas a eljuegoperfecto.com si cambiaron."""
+        self._sync_timer.stop()
+        game_id = self._game_ref[1]
+        if self.client.session is None or game_id is None:
+            return
+        body = self._sync_body()
+        if body is None or body == self._last_pushed:
+            if body is not None and not self._sync_busy:
+                self.sync_label.setText(self._synced_text())
+            return
+        if self._sync_busy:  # al terminar el envío en curso se manda de nuevo
+            self._sync_again = True
+            return
+        self._sync_busy = True
+        self.sync_label.setText("Enviando a eljuegoperfecto.com…")
+        payload = json.loads(body)
+
+        def job() -> None:
+            try:
+                detail = self.client.save_game(game_id, payload)
+            except ApiError as exc:
+                self._sync_done.emit(game_id, body, None, str(exc))
+            except Exception as exc:  # noqa: BLE001 - no debe tirar el hilo
+                self._sync_done.emit(game_id, body, None, f"Error inesperado: {exc}")
+            else:
+                self._sync_done.emit(game_id, body, detail, "")
+
+        self._sync_runner(job)
+
+    @staticmethod
+    def _synced_text() -> str:
+        return f"Sincronizado con eljuegoperfecto.com {time.strftime('%H:%M:%S')}"
+
+    def _on_sync_done(self, game_id: int, body: str, detail, error: str) -> None:
+        self._sync_busy = False
+        if error:
+            self.sync_label.setText("⚠ No se sincronizó")
+            self.sync_label.setToolTip(error)
+            self.statusBar().showMessage(f"eljuegoperfecto.com: {error}", 15000)
+            if self.client.session is None:  # la sesión expiró
+                self._sync_again = False
+                self._set_logged_in(False)
+                return
+        elif game_id == self._game_ref[1]:
+            self._last_pushed = body
+            self._game_detail = detail
+            self.sync_label.setText(self._synced_text())
+            self.sync_label.setToolTip("")
+        again, self._sync_again = self._sync_again, False
+        if again:
+            self.sync()
+
+    def flush_sync(self) -> None:
+        """Al cerrar: manda lo pendiente (sin hilo) si hay sesión y no hay envío en curso."""
+        if self._sync_busy or self.client.session is None or self._game_ref[1] is None:
+            return
+        self._sync_runner, runner = (lambda job: job()), self._sync_runner
+        try:
+            self.sync()
+        finally:
+            self._sync_runner = runner
 
     # -------------------------------------------------------------------- PDF
     def show_pdf_preview(self, innings: bool = True) -> None:
@@ -509,6 +624,7 @@ class MainWindow(QMainWindow):
         if self.scoreboard is not None:
             self.scoreboard.close()
         self.save()
+        self.flush_sync()
         super().closeEvent(event)
 
     def _update_tab_titles(self, away: str, home: str) -> None:
@@ -581,38 +697,3 @@ class MainWindow(QMainWindow):
         """El título del panel de captura incluye el nombre del equipo."""
         self.away_panel._refresh_editor()
         self.home_panel._refresh_editor()
-
-
-KNOWN_RESULTS = set(HITS) | set(ON_BASE) | set(OUTS) | set(OTHER)
-
-
-def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
-    """Equipo del partido del servidor con su lineup (titulares por turno al
-    bat y sus sustitutos) y las jugadas ya capturadas; los turnos sin dato
-    quedan vacíos."""
-    team = TeamGame(name=side.team.name, team_id=side.team.id, errors=errors or 0)
-    for line in side.batting:
-        order = line.batting_order
-        if order is None or not 1 <= order <= len(team.lineup):
-            continue
-        batter = Batter(name=line.name, position=line.position, player_id=line.player_id,
-                        entered_inning=line.entered_inning if line.sub_order else None)
-        for info in line.plays:
-            # El scorecard guarda un turno por entrada (el primero si bateó dos veces).
-            if info.result not in KNOWN_RESULTS or info.inning in batter.plays:
-                continue
-            picked_off = info.out_on_base and info.out_type == "PK"
-            batter.plays[info.inning] = PlateAppearance(
-                result=info.result, notation=info.notation, rbi=info.rbi,
-                reached=4 if info.scored else min(info.bases, 4),
-                out_on_base=info.out_on_base, picked_off=picked_off,
-                pickoff_notation=info.out_notation if picked_off else "",
-                tag_out_notation=(info.out_notation if info.out_on_base and info.out_type == "PC"
-                                  else ""),
-                stolen_bases=set(info.stolen_bases), dp_notation=info.dp_notation)
-        slot = team.lineup[order - 1]
-        if line.sub_order == 0 and not slot[0].name and slot[0].player_id is None:
-            slot[0] = batter
-        else:
-            slot.append(batter)
-    return team
