@@ -719,3 +719,21 @@ def test_double_click_hides_and_shows_view_options_and_photo_buttons(app):
     QTest.mouseDClick(window.season_name, Qt.MouseButton.LeftButton)        # sobre la tarjeta
     assert window.view_bar.isHidden() and window.stack.currentIndex() == 1
     window.close()
+
+
+def test_game_stats_cannot_be_maximized(app):
+    from PySide6.QtCore import Qt
+    from boxscore.widgets.lineup_table import STATS, stat_text
+    from boxscore.widgets.player_stats_window import PlayerStatsWindow
+    window = PlayerStatsWindow(STATS, stat_text)
+    window.show()
+    flags = window.windowFlags()
+    assert not flags & Qt.WindowType.WindowMaximizeButtonHint
+    assert flags & Qt.WindowType.WindowMinimizeButtonHint and flags & Qt.WindowType.WindowCloseButtonHint
+    assert window.minimumSize() == window.maximumSize()      # tamaño fijo
+    game = window.size()
+    window.set_view("season")
+    assert window.size() != game and window.minimumSize() == window.maximumSize()
+    window.toggle_controls()
+    assert window.minimumSize() == window.maximumSize() == window.size()
+    window.close()

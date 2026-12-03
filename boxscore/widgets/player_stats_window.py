@@ -107,7 +107,10 @@ class PlayerStatsWindow(QWidget):
         stat_text: Callable[[BatterLine, str], str],
         parent: QWidget | None = None,
     ):
-        super().__init__(parent, Qt.WindowType.Window)
+        # Sin maximizar: la ventana toma el tamaño justo de la vista (minimizar y cerrar, sí).
+        W = Qt.WindowType
+        super().__init__(parent, W.Window | W.WindowTitleHint | W.WindowSystemMenuHint
+                         | W.WindowMinimizeButtonHint | W.WindowCloseButtonHint)
         self.setObjectName("playerStatsWindow")
         self.setWindowTitle("Game Stats · The Perfect Boxscore")
         self.setStyleSheet(CARD_STYLE)
@@ -158,6 +161,8 @@ class PlayerStatsWindow(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 16)
+        # Tamaño fijo (el de la vista): no se estira ni se maximiza con doble clic en el título.
+        layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
         layout.setSpacing(10)
         layout.addWidget(self.view_bar)
         layout.addWidget(self.stack)
