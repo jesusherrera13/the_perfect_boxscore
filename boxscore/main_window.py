@@ -488,7 +488,11 @@ class MainWindow(QMainWindow):
             try:
                 detail = self.client.save_game(game_id, payload)
             except ApiError as exc:
-                self._sync_done.emit(game_id, body, None, str(exc))
+                message = str(exc)
+                if exc.status in (404, 405):  # el sitio aún no tiene PUT /boxscore/games/{id}
+                    message = ("eljuegoperfecto.com todavía no acepta cambios desde la app "
+                               "(falta actualizar el sitio).")
+                self._sync_done.emit(game_id, body, None, message)
             except Exception as exc:  # noqa: BLE001 - no debe tirar el hilo
                 self._sync_done.emit(game_id, body, None, f"Error inesperado: {exc}")
             else:

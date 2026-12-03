@@ -7,6 +7,8 @@ renglón en el servidor y a un turno / sustituto en la app.
 """
 from __future__ import annotations
 
+import re
+
 from boxscore.ejp_api import SERVER_RESULTS, GameSide
 from boxscore.models import (
     HITS,
@@ -24,8 +26,28 @@ from boxscore.widgets.uppercase import cap_name
 KNOWN_RESULTS = set(HITS) | set(ON_BASE) | set(OUTS) | set(OTHER)
 APP_TO_SERVER = {app: server for server, app in SERVER_RESULTS.items()}
 PLACEHOLDER_MAX = 40  # game_batting_lines.placeholder
+# La web guarda la anotación con la letra de la jugada ("F8", "L5", "E6", "FC6",
+# "SF9", "SH1-3"); la app guarda sólo el fildeo ("8") y pone la letra al mostrarla.
+NOTATION_PREFIX = {"FO": "F", "LO": "L", "SF": "SF", "FC": "FC", "ROE": "E", "SH": "SH"}
+# Nombres provisionales que pone el sistema a un renglón sin jugador: en la app
+# el turno queda sin nombre (se ve "Bateador N" en gris).
+AUTO_PLACEHOLDER = re.compile(r"(Bateador|Cambio) \d+(-\d+)?")
 # Posiciones que acepta el servidor (BoxscoreController::POSITIONS).
 SERVER_POSITIONS = {"P", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH", "PH", "PR"}
+
+
+def notation_to_server(result: str, notation: str) -> str:
+    prefix = NOTATION_PREFIX.get(result)
+    if notation and prefix and not notation.startswith(prefix):
+        return prefix + notation
+    return notation
+
+
+def notation_from_server(result: str, notation: str) -> str:
+    prefix = NOTATION_PREFIX.get(result)
+    if prefix and notation.startswith(prefix) and notation[len(prefix):][:1].isdigit():
+        return notation[len(prefix):]
+    return notation
 
 
 # ------------------------------------------------------- servidor -> app
@@ -40,7 +62,10 @@ def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
         order = line.batting_order
         if order is None or not 1 <= order <= len(team.lineup):
             continue
-        batter = Batter(name=line.name, position=line.position, player_id=line.player_id,
+        name = line.name
+        if line.player_id is None and AUTO_PLACEHOLDER.fullmatch(name.strip()):
+            name = ""
+        batter = Batter(name=name, position=line.position, player_id=line.player_id,
                         entered_inning=line.entered_inning if line.sub_order else None)
         slot = team.lineup[order - 1]
         if line.sub_order == 0 and not slot[0].name and slot[0].player_id is None:
@@ -61,7 +86,8 @@ def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
                 continue
             picked_off = info.out_on_base and info.out_type == "PK"
             play = PlateAppearance(
-                result=info.result, notation=info.notation, rbi=info.rbi,
+                result=info.result, notation=notation_from_server(info.result, info.notation),
+                rbi=info.rbi,
                 reached=4 if info.scored else min(info.bases, 4),
                 out_on_base=info.out_on_base, picked_off=picked_off,
                 pickoff_notation=info.out_notation if picked_off else "",
@@ -131,7 +157,7 @@ def team_batting(team: TeamGame, team_id: int) -> list[dict]:
             appearance = {
                 "inning": inning,
                 "result": APP_TO_SERVER.get(play.result, play.result),
-                "notation": play.notation or None,
+                "notation": notation_to_server(play.result, play.notation) or None,
                 "rbi": max(play.rbi, 1) if play.result == "HR" else play.rbi,
                 "bases": play.reached,
                 "scored": play.reached == 4 and not play.out_on_base,

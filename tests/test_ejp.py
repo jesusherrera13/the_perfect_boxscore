@@ -388,7 +388,7 @@ def test_payload_roundtrip_keeps_pinch_runner_and_dp():
     single = team.lineup[0][0].plays[3]
     assert (single.pinch_runner, single.pinch_base) == (1, 1)
     assert team.lineup[2][0].plays[2].dp_runner == 0
-    assert team.lineup[1][0].name == "Bateador 2"
+    assert team.lineup[1][0].name == ""                # provisional: turno sin nombre
     # Vuelve a dar el mismo cuerpo (no hay envíos de más tras cargar).
     again = scorecard_payload(team, TeamGame(name="Tomateros", team_id=20))
     assert [l["plate_appearances"] for l in again["batting"]] == \
@@ -446,3 +446,33 @@ def test_no_sync_without_session_or_site_game(app, tmp_path, monkeypatch):
     window.away_table.data_changed.emit()
     assert not window._sync_timer.isActive()
     window.sync()
+
+
+def test_notation_with_web_letters_and_auto_placeholders():
+    data = dict(GAME_JSON, home={"team": {"id": 20, "name": "Tomateros"}, "roster": [], "batting": [
+        {"player_id": None, "name": "Bateador 1", "batting_order": 1, "row": 1, "plays": [
+            {"inning": 1, "result": "FO", "notation": "F1"}]},
+        {"player_id": None, "name": "Christian Monroy", "batting_order": 2, "row": 2, "plays": [
+            {"inning": 1, "result": "LO", "notation": "L5"}]},
+        {"player_id": None, "name": "Bateador 3", "batting_order": 3, "row": 3, "plays": [
+            {"inning": 1, "result": "ROE", "notation": "E6"}]}]})
+    team = game_team(GameDetail.from_dict(data).home)
+    assert [team.lineup[i][0].name for i in range(3)] == ["", "Christian Monroy", ""]
+    assert [team.lineup[i][0].plays[1].label() for i in range(3)] == ["F1", "L5", "ROE-6"]
+    sent = scorecard_payload(TeamGame(name="V", team_id=10), team)["batting"]
+    assert [l["plate_appearances"][0]["notation"] for l in sent] == ["F1", "L5", "E6"]
+    assert [l["placeholder"] for l in sent] == ["Bateador 1", "Christian Monroy", "Bateador 3"]
+
+
+def test_sync_explains_when_site_lacks_save_endpoint(app, tmp_path, monkeypatch):
+    window, _ = logged_window(tmp_path, monkeypatch)
+    window._sync_runner = lambda job: job()
+    window.select_tournament(1)
+    window.select_game(9)
+
+    def not_allowed(game_id, body):
+        raise ApiError("Método no permitido para esta ruta.", 405)
+    window.client.save_game = not_allowed
+    window.away.lineup[2][0].name = "Otro"
+    window.sync()
+    assert "todavía no acepta cambios" in window.sync_label.toolTip()
