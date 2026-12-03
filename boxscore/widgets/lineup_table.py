@@ -1,0 +1,1147 @@
+"""Scorecard del lineup: una casilla por entrada y estadísticas calculadas.
+
+Columnas: Jugador, Pos, entradas 1-9, AB, R, H, RBI, BB, K, LOB (etiquetas).
+Al hacer clic en una casilla de entrada se abre su jugada en el ``PlayEditor``
+de arriba; "Siguiente" pasa al siguiente bateador y, al 3er out, a quien abre
+la siguiente entrada.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from PySide6.QtCore import QSize, QStringListModel, QTimer, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QCompleter,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSizePolicy,
+    QSpacerItem,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+from shiboken6 import isValid
+
+from boxscore.ejp_api import RosterPlayer
+from boxscore.widgets.uppercase import cap_name
+from boxscore.models import (
+    BASE_NAMES,
+    INNINGS,
+    STEAL_NAMES,
+    LINEUP_SIZE,
+    POSITIONS,
+    Batter,
+    BatterLine,
+    TeamGame,
+    format_rate,
+    team_totals,
+)
+from boxscore.scorecard import (
+    CELL_EMPTY,
+    CELL_INACTIVE,
+    CELL_NEXT_INNING,
+    CELL_PINCH_RUN,
+    CELL_PLAYED,
+    CELL_SKIPPED,
+    InningState,
+    apply_walk,
+    batter_line,
+    cell_state,
+    compute_innings,
+    dp_batter_for,
+    dp_candidates,
+    next_cell,
+    pinch_run_play,
+    previous_cell,
+)
+from boxscore.storage import play_from_dict, play_to_dict
+from boxscore.widgets.diamond import CURRENT_ROLE, DIAMOND_ROLE, DiamondDelegate, DiamondInfo
+from boxscore.widgets.icons import make_icon
+from boxscore.widgets.play_editor import PlayEditor
+from boxscore.widgets.player_stats_window import PlayerStatsWindow
+
+STATS = [
+    ("AB", "ab"), ("R", "r"), ("H", "h"), ("RBI", "rbi"), ("BB", "bb"), ("K", "k"),
+    ("SB", "sb"), ("PK", "pk"), ("DP", "dp"), ("LOB", "lob"), ("AVG", "avg"),
+]
+RATE_STATS = {"avg"}  # se muestran como .333
+COL_NAME, COL_POS = 0, 1
+FIRST_INNING_COL = 2
+FIRST_STAT_COL = FIRST_INNING_COL + INNINGS
+HEADERS = ["Jugador", "Pos"] + [str(i) for i in range(1, INNINGS + 1)] + [h for h, _ in STATS]
+
+# Anchos de columna (px)
+NAME_COL_WIDTH = 220  # nombre + botón Game Stats
+SLIM_NAME_COL_WIDTH = 185  # vista compacta: sin botón Game Stats, más angosta
+POS_COL_WIDTH = 50   # combo de 2 caracteres ("SS", "LF") + flecha
+INNING_COL_WIDTH = 80
+STAT_COL_WIDTH = 40
+RATE_COL_WIDTH = 50  # AVG: ".333" / "1.000"
+ROW_HEIGHT = 30
+# Botón de vista del scorecard: el tooltip dice a qué vista se cambia.
+COMPACT_TIP = "Vista compacta: solo la entrada en juego"
+FULL_TIP = "Vista completa: todas las entradas"
+GAME_STATS_TEXT = "Game Stats"  # abre la ventana con foto y estadísticas del jugador
+REMOVE_COLOR = "#ff8a80"  # quitar sustituto (rojo, como antes el texto)
+UNDO_LIMIT = 200  # cambios de jugada que se pueden deshacer
+SUMMARY_ROW_HEIGHT = 26  # Totales y LOB
+SUB_PREFIX = "└"
+STEAL_SHORT = {2: "2", 3: "3", 4: "H"}  # "SB2·3" en la casilla
+SUPERSCRIPT = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+PINCH_MARK = "CE"  # corredor emergente (en la casilla del bateador y en la del corredor)
+
+# Colores de las casillas (fondo, texto)
+COLORS = {
+    "hit": ("#1b2a3f", "#8fc1ff"),
+    "scored": ("#1d3527", "#7ee2a8"),
+    "out": ("#1a2027", "#e6e8eb"),
+    "on_base": ("#1b2a3f", "#c5ccd4"),
+    "out_on_base": ("#3a1f22", "#ff8a80"),
+    "current": ("#22324a", "#ffffff"),
+    CELL_EMPTY: ("#1a2027", "#e6e8eb"),
+    CELL_NEXT_INNING: ("#4a3b14", "#f5c46b"),
+    CELL_SKIPPED: ("#14191e", "#4a5563"),
+    CELL_INACTIVE: ("#101418", "#4a5563"),
+}
+
+
+def stat_text(line: BatterLine, attr: str) -> str:
+    """Texto de la estadística: conteos tal cual; AVG como .333 (sin AB: .000)."""
+    value = getattr(line, attr)
+    return format_rate(value) if attr in RATE_STATS else str(value)
+
+
+@dataclass
+class TeamLine:
+    """Lo que el marcador necesita de un equipo."""
+
+    runs_by_inning: list[int | None]
+    runs: int
+    hits: int
+    lob: int
+
+
+class LineupTable(QTableWidget):
+    stats_changed = Signal()
+    selection_changed = Signal()
+    current_changed = Signal()   # cambió la casilla (bateador, entrada) activa
+    data_changed = Signal()      # cambió nombre/posición (para guardar el partido)
+    slim_changed = Signal()      # cambió el modo Slim o la entrada que muestra
+    stats_requested = Signal(object)  # botón Game Stats de un registro (Batter)
+
+    def __init__(self, team: TeamGame, parent: QWidget | None = None):
+        super().__init__(0, len(HEADERS), parent)
+        self.setObjectName("lineupTable")
+        self.team = team
+        self._selected: Batter | None = None
+        self._current: tuple[Batter, int] | None = None
+        self.states: list[InningState] = compute_innings(team)
+        # Slim: solo una columna de entrada (la del turno activo), con ◀ ▶ para
+        # ver las ya jugadas. ``_followed`` = entrada del turno activo la última
+        # vez (si cambia, la vista la sigue).
+        self.slim = False
+        self.view_inning = 1
+        self._followed: int | None = None
+        # Deshacer: fotos de las jugadas antes de cada cambio, con la casilla
+        # donde se hizo. ``_plays_snapshot`` es la foto del estado actual.
+        self._undo: list[tuple[list, tuple[Batter, int] | None]] = []
+        self._redo: list[tuple[list, tuple[Batter, int] | None]] = []  # lo deshecho
+        self._plays_snapshot = self._snapshot_plays()
+        # Turno al bat: entrada -> motivo por el que este equipo aún no puede
+        # capturar jugadas nuevas en ella ("" = sí puede). None = sin restricción.
+        # Outs de la media entrada en juego (los del marcador). None = sin partido.
+        self.game_outs: Callable[[], int] | None = None
+        # Roster del equipo (eljuegoperfecto.com): se ofrece al escribir el nombre.
+        self.roster: list[RosterPlayer] = []
+
+        self.setHorizontalHeaderLabels(HEADERS)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setWordWrap(True)
+
+        header = self.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        header.setStretchLastSection(False)
+        header.setHighlightSections(False)
+        header.setDefaultSectionSize(STAT_COL_WIDTH)
+        header.resizeSection(COL_NAME, NAME_COL_WIDTH)
+        header.resizeSection(COL_POS, POS_COL_WIDTH)
+        self._diamond_delegate = DiamondDelegate(self)
+        for i in range(INNINGS):
+            header.resizeSection(FIRST_INNING_COL + i, INNING_COL_WIDTH)
+            self.setItemDelegateForColumn(FIRST_INNING_COL + i, self._diamond_delegate)
+        for i, (_, attr) in enumerate(STATS):
+            if attr in RATE_STATS:
+                header.resizeSection(FIRST_STAT_COL + i, RATE_COL_WIDTH)
+        # Filas de alto fijo: no se pueden redimensionar arrastrando.
+        self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.verticalHeader().setDefaultSectionSize(ROW_HEIGHT)
+        self.verticalHeader().setMinimumSectionSize(SUMMARY_ROW_HEIGHT)
+        self.verticalHeader().setMinimumWidth(24)
+        self.verticalHeader().sectionClicked.connect(self._select_row)
+        self.cellClicked.connect(self._on_cell_clicked)
+        QApplication.instance().focusChanged.connect(self._on_focus_changed)
+
+        # Columnas AB … AVG ocultas: van en la fila del turno y en "Game Stats".
+        for i in range(len(STATS)):
+            self.setColumnHidden(FIRST_STAT_COL + i, True)
+
+        self.rebuild()
+        self._fit_width()
+
+    # ------------------------------------------------------------ construcción
+    def _rows(self) -> list[tuple[int, int, Batter]]:
+        return [
+            (slot_idx, sub_idx, batter)
+            for slot_idx, slot in enumerate(self.team.lineup)
+            for sub_idx, batter in enumerate(slot)
+        ]
+
+    def rebuild(self) -> None:
+        """Reconstruye las filas a partir del modelo (tras mover/agregar/quitar)."""
+        self.clearSpans()
+        self.clearContents()
+        self._inning_combos: list[tuple[Batter, QComboBox]] = []
+        rows = self._rows()
+        self.setRowCount(len(rows) + 2)  # + Totales + LOB
+        labels = []
+        for row, (slot_idx, sub_idx, batter) in enumerate(rows):
+            self._build_row(row, slot_idx, sub_idx, batter)
+            labels.append(str(slot_idx + 1) if sub_idx == 0 else "")
+        self.setVerticalHeaderLabels(labels + ["", ""])
+        self._build_summary_rows(len(rows))
+        self.refresh()
+
+    def _build_row(self, row: int, slot_idx: int, sub_idx: int, batter: Batter) -> None:
+        is_sub = sub_idx > 0
+        batter.name = cap_name(batter.name)  # partidos guardados en mayúsculas
+        name = QLineEdit(batter.name)
+        name.setPlaceholderText("Sustituto" if is_sub else f"Bateador {slot_idx + 1}")
+        name.textChanged.connect(lambda text, b=batter: self._on_name_changed(b, text))
+        # Se capitaliza al salir del campo (o con Enter), no mientras se escribe.
+        name.editingFinished.connect(
+            lambda n=name: n.text() != cap_name(n.text()) and n.setText(cap_name(n.text())))
+        # Si el nombre no cabe, se ve su inicio (no el final) fuera de edición.
+        name.setCursorPosition(0)
+        name.editingFinished.connect(lambda n=name: n.setCursorPosition(0))
+        # Celda: [└] nombre [entrada del cambio] · botón Game Stats del jugador.
+        cell = QWidget(objectName="subCell")
+        layout = QHBoxLayout(cell)
+        layout.setContentsMargins(6 if is_sub else 0, 0, 2, 0)
+        layout.setSpacing(4)
+        if is_sub:
+            layout.addWidget(QLabel(SUB_PREFIX, objectName="subArrow"))
+        if not is_sub:  # el titular llena el alto de la fila (como antes, sin botón)
+            name.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        layout.addWidget(name, 1)
+        if is_sub:
+            combo = self._inning_combo(batter)
+            self._inning_combos.append((batter, combo))
+            layout.addWidget(combo)
+        stats = QPushButton(objectName="rowStatsButton")
+        stats.setIcon(make_icon("stats", "#ffffff"))
+        stats.setIconSize(QSize(12, 12))
+        stats.setFixedSize(22, 22)
+        stats.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        stats.setToolTip(f"{GAME_STATS_TEXT}: foto y estadísticas del jugador en el partido")
+        stats.clicked.connect(lambda _=False, b=batter: self.stats_requested.emit(b))
+        layout.addWidget(stats)
+        # Después de agregarlo a la celda: sin padre, setVisible(True) lo abriría
+        # un instante como ventana propia (parpadeo al abrir la app).
+        stats.setVisible(not self.slim)  # en la vista compacta no se muestra
+        self.setCellWidget(row, COL_NAME, cell)
+
+        pos = QComboBox()
+        pos.addItems([""] + POSITIONS)
+        pos.setCurrentText(batter.position)
+        pos.currentTextChanged.connect(lambda text, b=batter: self._on_position_changed(b, text))
+        self.setCellWidget(row, COL_POS, pos)
+        if self.roster:
+            self._attach_roster(name, pos, batter)
+
+        for i in range(INNINGS):
+            item = QTableWidgetItem()
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.setItem(row, FIRST_INNING_COL + i, item)
+        for i in range(len(STATS)):
+            self.setItem(row, FIRST_STAT_COL + i, self._label_item())
+
+    # ------------------------------------------------------------------ roster
+    def set_roster(self, players: list[RosterPlayer]) -> None:
+        """Jugadores que se ofrecen al escribir el nombre de un bateador."""
+        self.roster = list(players)
+        self.rebuild()
+
+    def _attach_roster(self, name: QLineEdit, pos: QComboBox, batter: Batter) -> None:
+        """Autocompletado con el roster: al escoger un jugador se ponen su
+        nombre, su posición (si el turno no tenía) y su id del servidor."""
+        labels = [p.label() for p in self.roster]
+        completer = QCompleter(QStringListModel(labels, name), name)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setMaxVisibleItems(12)
+        name.setCompleter(completer)
+        name.setToolTip("Escribe para buscar en el roster del equipo")
+        by_label = dict(zip(labels, self.roster))
+
+        def chosen(label: str) -> None:
+            player = by_label.get(label)
+            if player is None or not isValid(name):
+                return
+            # QCompleter escribe la etiqueta completa: se cambia por el nombre.
+            name.setText(cap_name(player.name))
+            name.setCursorPosition(0)
+            batter.player_id = player.player_id
+            if player.position in POSITIONS and not batter.position:
+                pos.setCurrentText(player.position)
+            self.data_changed.emit()
+
+        completer.activated[str].connect(lambda label: QTimer.singleShot(0, lambda: chosen(label)))
+
+    def _roster_player(self, player_id: int | None) -> RosterPlayer | None:
+        return next((p for p in self.roster if p.player_id == player_id), None)
+
+    def _inning_combo(self, batter: Batter) -> QComboBox:
+        """Selector de la entrada en que se hizo el cambio."""
+        combo = QComboBox(objectName="inningCombo")
+        combo.setToolTip("Entrada en que entró el sustituto")
+        combo.addItem("", None)
+        for inning in range(1, INNINGS + 1):
+            combo.addItem(str(inning), inning)
+        combo.setCurrentIndex(max(combo.findData(batter.entered_inning), 0))
+        combo.currentIndexChanged.connect(
+            lambda _, c=combo, b=batter: self._on_entered_changed(b, c.currentData())
+        )
+        combo.setFixedWidth(44)
+        return combo
+
+    def _build_summary_rows(self, first: int) -> None:
+        bold = QFont()
+        bold.setBold(True)
+        for row, caption in ((first, "Totales"), (first + 1, "LOB")):
+            for col in range(len(HEADERS)):
+                item = QTableWidgetItem()
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item.setFont(bold)
+                self.setItem(row, col, item)
+            self.item(row, COL_NAME).setText(caption)
+        self.setSpan(first + 1, FIRST_STAT_COL, 1, len(STATS))
+        self.setRowHeight(first, SUMMARY_ROW_HEIGHT)
+        self.setRowHeight(first + 1, SUMMARY_ROW_HEIGHT)
+
+    @staticmethod
+    def _label_item() -> QTableWidgetItem:
+        item = QTableWidgetItem()
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        return item
+
+    def _fit_width(self) -> None:
+        """Ancho fijo = suma de columnas, sin espacio vacío a la derecha."""
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        # Números de fila: su sizeHint se queda corto frente al ancho real con el
+        # estilo (19 vs 24 px), y la barra tapaba la última columna.
+        vheader = self.verticalHeader()
+        width = (
+            max(vheader.sizeHint().width(), vheader.width())
+            + self.horizontalHeader().length()
+            + self.verticalScrollBar().sizeHint().width()
+            + 2 * self.frameWidth()
+            + 8  # holgura para que la barra no se encime
+        )
+        self.setFixedWidth(width)
+
+    # ------------------------------------------------------------------ Slim
+    def current_inning(self) -> int:
+        """Entrada que se está capturando (la del turno activo)."""
+        cur = self.current()
+        if cur is not None:
+            return cur[2]
+        started = [s.inning for s in self.states if s.started]
+        return max(started, default=1)
+
+    def last_inning(self) -> int:
+        """Última entrada jugada o en juego (hasta ahí llega ▶)."""
+        started = [s.inning for s in self.states if s.started]
+        return max([self.current_inning(), *started])
+
+    def set_slim(self, slim: bool) -> None:
+        """Slim: oculta las columnas de entradas menos la que está en juego."""
+        self.slim = slim
+        self.view_inning = self.current_inning()
+        self._apply_slim()
+
+    def show_inning(self, inning: int) -> None:
+        """En Slim, muestra otra entrada (solo las ya jugadas)."""
+        self.view_inning = inning
+        self._apply_slim()
+
+    def _apply_slim(self) -> None:
+        self.view_inning = min(max(self.view_inning, 1), self.last_inning())
+        for i in range(INNINGS):
+            self.setColumnHidden(FIRST_INNING_COL + i, self.slim and i + 1 != self.view_inning)
+        self.setColumnHidden(COL_POS, self.slim)  # vista compacta: sin la columna Pos
+        # Vista compacta: sin los botones de Game Stats (y Jugador sin su espacio).
+        for btn in self.viewport().findChildren(QPushButton, "rowStatsButton"):
+            btn.setVisible(not self.slim)
+        self.horizontalHeader().resizeSection(
+            COL_NAME, SLIM_NAME_COL_WIDTH if self.slim else NAME_COL_WIDTH)
+        self._fit_width()
+        self.slim_changed.emit()
+
+    # -------------------------------------------------------------- refresco
+    def refresh(self) -> None:
+        """Recalcula entradas, casillas y estadísticas a partir de las jugadas."""
+        self.states = compute_innings(self.team)
+        rows = self._rows()
+        lines = []
+        for row, (slot_idx, _, batter) in enumerate(rows):
+            for i in range(INNINGS):
+                self._paint_cell(self.item(row, FIRST_INNING_COL + i), batter, slot_idx, i + 1)
+            line = batter_line(batter, self.states, self.team)
+            lines.append(line)
+            for i, (_, attr) in enumerate(STATS):
+                self.item(row, FIRST_STAT_COL + i).setText(stat_text(line, attr))
+
+        totals_row, lob_row = len(rows), len(rows) + 1
+        totals = team_totals(lines)
+        for i, state in enumerate(self.states):
+            self.item(totals_row, FIRST_INNING_COL + i).setText(str(state.runs) if state.started else "")
+            self.item(lob_row, FIRST_INNING_COL + i).setText(str(state.lob) if state.complete else "")
+        for i, (_, attr) in enumerate(STATS):
+            self.item(totals_row, FIRST_STAT_COL + i).setText(stat_text(totals, attr))
+        self.item(lob_row, FIRST_STAT_COL).setText(
+            f"{sum(s.lob for s in self.states)} en el juego"
+        )
+        self._sync_inning_combos()
+        self._apply_selection()
+        inning = self.current_inning()
+        if inning != self._followed:  # cambió la entrada en juego: Slim la sigue
+            self._followed = inning
+            if self.slim:
+                self.view_inning = inning
+                self._apply_slim()
+
+    def _sync_inning_combos(self) -> None:
+        """Entrada del cambio de cada sustituto (cambia sola al asignar un
+        corredor emergente o al deshacer)."""
+        for batter, combo in getattr(self, "_inning_combos", []):
+            if not isValid(combo):
+                continue
+            index = max(combo.findData(batter.entered_inning), 0)
+            if combo.currentIndex() != index:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(index)
+                combo.blockSignals(False)
+
+    def _paint_cell(self, item: QTableWidgetItem, batter: Batter, slot: int, inning: int) -> None:
+        state = cell_state(self.team, self.states, batter, slot, inning)
+        text, style, diamond, detail = "", state, None, ""
+        is_runner = state == CELL_PINCH_RUN
+        play = (pinch_run_play(self.team, batter, slot, inning) if is_runner
+                else batter.plays.get(inning))
+        runner = (self.team.pinch_runner_of(slot, play)
+                  if state == CELL_PLAYED and play is not None else None)
+        if runner is not None:
+            # Bateador con corredor emergente: su jugada y el corrido hasta la
+            # base donde entró el corredor; sin carrera ni LOB (son del corredor).
+            text = play.label() + (str(play.rbi).translate(SUPERSCRIPT) if play.rbi else "")
+            steals = play.batter_steals()
+            diamond = DiamondInfo(play.pinch_base, False, False, False, frozenset(steals))
+            extra = ["SB" + "·".join(STEAL_SHORT[b] for b in sorted(steals))] if steals else []
+            extra.append(PINCH_MARK)
+            text = f"{text}\n{' '.join(extra)}"
+            style = "hit" if play.is_hit else "on_base"
+            detail = (f"Corredor emergente: {runner.name or 'Sustituto'} "
+                      f"(entró en {BASE_NAMES[play.pinch_base]})")
+        elif state in (CELL_PLAYED, CELL_PINCH_RUN):
+            if is_runner:
+                # Corredor emergente: sin turno al bat; su corrido desde la base
+                # donde entró (lo que pasó después: robos, carrera, out, LOB).
+                text = PINCH_MARK
+                steals = play.runner_steals()
+                start = play.pinch_base
+            else:
+                text = play.label() + (str(play.rbi).translate(SUPERSCRIPT) if play.rbi else "")
+                steals = play.stolen_bases
+                start = 0
+            stranded = play.on_base and self.states[inning - 1].complete
+            # Out del bateador: no hubo avance de bases, solo se muestra la jugada.
+            diamond = None if play.batter_out else DiamondInfo(
+                play.reached, play.scored, play.out_on_base or play.dp_out, stranded,
+                frozenset(steals), start
+            )
+            extra = []  # segunda línea de la casilla: robos y LOB
+            if steals:
+                extra.append("SB" + "·".join(STEAL_SHORT[b] for b in sorted(steals)))
+            if play.dp_out:
+                dp = play.dp_label(self.states[inning - 1].dp_outs.get(slot))
+                extra.append(dp)
+                style, detail = "out_on_base", f"Out en doble play ({dp})"
+            elif play.pickoff_label():
+                extra.append(play.pickoff_label())
+                style, detail = "out_on_base", f"Out por revire ({play.pickoff_label()})"
+            elif play.tag_out_label():
+                extra.append(play.tag_out_label())
+                style, detail = "out_on_base", f"Out en pisa y corre ({play.tag_out_notation})"
+            elif play.out_on_base:
+                style, detail = "out_on_base", "Out en base"
+            elif play.scored:
+                style, detail = "scored", "Anotó"
+            elif stranded:
+                extra.append("LOB")
+                style, detail = "on_base", "Quedó en base (LOB)"
+            elif play.on_base:
+                style, detail = "on_base", f"En {BASE_NAMES[play.reached]}"
+            else:
+                style, detail = "out", "Out"
+                runner_slot = play.dp_runner if play.result == "DP" else None
+                if runner_slot in self.states[inning - 1].dp_outs:
+                    who = self.team.runner_name(runner_slot, inning)
+                    detail = f"Doble play: también fue out {who}"
+            if play.is_hit and style == "on_base" and not is_runner:
+                style = "hit"
+            if extra:
+                text = f"{text}\n{' '.join(extra)}"
+            if steals:
+                names = ", ".join(STEAL_NAMES[b] for b in sorted(steals))
+                detail = f"{detail} · {names}"
+            if is_runner:
+                hitter = self.team.active_batter(slot, inning)
+                detail = (f"Corredor emergente por {hitter.name or f'Bateador {slot + 1}'} "
+                          f"(entró en {BASE_NAMES[play.pinch_base]}) · {detail}")
+        elif state == CELL_NEXT_INNING:
+            text = f"→ {inning + 1}ª"
+
+        is_current = self._is_current(batter, inning)
+        if is_current:
+            style = "current"
+        bg, fg = COLORS[style]
+        item.setText(text)
+        if style in (CELL_SKIPPED, CELL_INACTIVE):
+            # Rayado diagonal: casilla que no se usa.
+            item.setBackground(QBrush(QColor("#2f3843"), Qt.BrushStyle.BDiagPattern))
+        else:
+            item.setBackground(QBrush(QColor(bg)))
+        item.setForeground(QBrush(QColor(fg)))
+        # Captura libre: solo se bloquea si el jugador no estaba en el juego.
+        enabled = state != CELL_INACTIVE
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled if enabled else Qt.ItemFlag.NoItemFlags)
+        tips = {
+            CELL_NEXT_INNING: f"Se terminó la entrada; abre la entrada {inning + 1}",
+            CELL_SKIPPED: "Se terminó la entrada antes de su turno",
+            CELL_INACTIVE: "No estaba en el juego en esta entrada",
+        }
+        item.setToolTip(tips.get(state, detail))
+        item.setData(DIAMOND_ROLE, diamond)
+        item.setData(CURRENT_ROLE, is_current)
+
+    def _is_current(self, batter: Batter, inning: int) -> bool:
+        return self._current is not None and self._current[0] is batter and self._current[1] == inning
+
+    def line(self) -> TeamLine:
+        return TeamLine(
+            runs_by_inning=[s.runs if s.started else None for s in self.states],
+            runs=sum(s.runs for s in self.states),
+            hits=sum(s.hits for s in self.states),
+            lob=sum(s.lob for s in self.states),
+        )
+
+    def totals(self) -> BatterLine:
+        return team_totals([batter_line(b, self.states, self.team) for b in self.team.batters()])
+
+    # ------------------------------------------------------- casilla actual
+    def slot_of(self, batter: Batter) -> int | None:
+        for slot_idx, slot in enumerate(self.team.lineup):
+            if any(b is batter for b in slot):
+                return slot_idx
+        return None
+
+    def current(self) -> tuple[Batter, int, int] | None:
+        """(bateador, turno, entrada) de la casilla activa."""
+        if self._current is None:
+            return None
+        batter, inning = self._current
+        slot = self.slot_of(batter)
+        return None if slot is None else (batter, slot, inning)
+
+    def set_current(self, batter: Batter, inning: int) -> None:
+        self._current = (batter, inning)
+        self._selected = batter
+        self.refresh()
+        self.selection_changed.emit()
+        self.current_changed.emit()
+        row = next(r for r, (_, _, b) in enumerate(self._rows()) if b is batter)
+        self.scrollToItem(self.item(row, FIRST_INNING_COL + inning - 1))
+
+    def capture_lock(self) -> str:
+        """Captura libre: ninguna casilla se bloquea (antes se esperaba a que
+        terminara la media entrada del otro equipo). Siempre ""."""
+        return ""
+
+    def current_pending(self) -> bool:
+        """La casilla activa se puede capturar pero aún no tiene jugada válida."""
+        cur = self.current()
+        if cur is None:
+            return False
+        batter, slot, inning = cur
+        return cell_state(self.team, self.states, batter, slot, inning) == CELL_EMPTY
+
+    def go(self, delta: int) -> None:
+        """Mueve la casilla activa al bateador siguiente (+1) o anterior (-1)."""
+        if not self.can_go(delta):
+            return
+        _, slot, inning = self.current()
+        slot, inning = (next_cell if delta > 0 else previous_cell)(self.states, slot, inning)
+        self.set_current(self.team.active_batter(slot, inning), inning)
+
+    def can_go(self, delta: int) -> bool:
+        cur = self.current()
+        if cur is None:
+            return False
+        _, slot, inning = cur
+        return (next_cell if delta > 0 else previous_cell)(self.states, slot, inning) is not None
+
+    def _on_cell_clicked(self, row: int, col: int) -> None:
+        rows = self._rows()
+        if row >= len(rows):
+            return
+        batter = rows[row][2]
+        inning = col - FIRST_INNING_COL + 1
+        if 1 <= inning <= INNINGS and self.item(row, col).flags() & Qt.ItemFlag.ItemIsEnabled:
+            slot = rows[row][0]
+            if pinch_run_play(self.team, batter, slot, inning) is not None:
+                # Corredor emergente: su corrido se captura en la jugada del bateador.
+                batter = self.team.active_batter(slot, inning)
+            if self._is_current(batter, inning):
+                return
+            self.set_current(batter, inning)
+        else:
+            self.select_batter(batter)
+
+    # ------------------------------------------------------------- selección
+    def selected_position(self) -> tuple[int, int] | None:
+        """(turno, índice dentro del turno) del registro seleccionado; 0 = titular."""
+        for slot_idx, slot in enumerate(self.team.lineup):
+            for sub_idx, batter in enumerate(slot):
+                if batter is self._selected:
+                    return slot_idx, sub_idx
+        return None
+
+    def selected_batter(self) -> Batter | None:
+        return self._selected if self.selected_position() else None
+
+    def select_batter(self, batter: Batter | None) -> None:
+        if batter is self._selected:
+            return
+        self._selected = batter
+        self._apply_selection()
+        self.selection_changed.emit()
+
+    def _select_row(self, row: int) -> None:
+        rows = self._rows()
+        if 0 <= row < len(rows):
+            self.select_batter(rows[row][2])
+
+    def _apply_selection(self) -> None:
+        self.clearSelection()
+        for row, (_, _, batter) in enumerate(self._rows()):
+            if batter is self._selected:
+                self.selectRow(row)
+                return
+
+    def _on_focus_changed(self, _old: QWidget | None, new: QWidget | None) -> None:
+        """Al hacer clic en el nombre o la posición, esa fila queda seleccionada."""
+        if new is None or not isValid(self):
+            return
+        viewport = self.viewport()
+        widget = new
+        while widget is not None and widget.parentWidget() is not viewport:
+            widget = widget.parentWidget()
+        if widget is not None:
+            self._select_row(self.indexAt(widget.geometry().center()).row())
+
+    # -------------------------------------------------------------- acciones
+    def can_move(self, delta: int) -> bool:
+        pos = self.selected_position()
+        if pos is None:
+            return False
+        slot_idx, sub_idx = pos
+        if sub_idx == 0:
+            return 0 <= slot_idx + delta < len(self.team.lineup)
+        return 1 <= sub_idx + delta < len(self.team.lineup[slot_idx])
+
+    def can_remove(self) -> bool:
+        pos = self.selected_position()
+        return pos is not None and pos[1] > 0  # los titulares no se quitan
+
+    def move_selected(self, delta: int) -> None:
+        if not self.can_move(delta):
+            return
+        slot_idx, sub_idx = self.selected_position()
+        if sub_idx == 0:
+            seq, i = self.team.lineup, slot_idx
+        else:
+            seq, i = self.team.lineup[slot_idx], sub_idx
+            # El corredor emergente se guarda por su lugar dentro del turno.
+            self.team.reindex_pinch_runners(slot_idx, {i: i + delta, i + delta: i})
+        seq[i], seq[i + delta] = seq[i + delta], seq[i]
+        self._structure_changed()
+
+    def add_sub_to_selected(self) -> None:
+        pos = self.selected_position()
+        if pos is None:
+            return
+        slot_idx, sub_idx = pos
+        new = Batter()
+        self.team.lineup[slot_idx].insert(sub_idx + 1, new)
+        self._selected = new
+        self._structure_changed()
+
+    def remove_selected(self) -> None:
+        if not self.can_remove():
+            return
+        slot_idx, sub_idx = self.selected_position()
+        self.team.reindex_pinch_runners(slot_idx, {
+            i: (None if i == sub_idx else i - 1)
+            for i in range(sub_idx, len(self.team.lineup[slot_idx]))
+        })
+        removed = self.team.lineup[slot_idx].pop(sub_idx)
+        if self._current and self._current[0] is removed:
+            self._current = None
+        self._selected = self.team.lineup[slot_idx][sub_idx - 1]
+        self._structure_changed()
+
+    def _structure_changed(self) -> None:
+        # Se difiere para no destruir widgets mientras procesan un evento.
+        QTimer.singleShot(0, self._rebuild_and_notify)
+
+    def _rebuild_and_notify(self) -> None:
+        self.rebuild()
+        self.stats_changed.emit()
+        self.selection_changed.emit()
+        self.current_changed.emit()
+
+    # ------------------------------------------------------------- edición
+    def play_changed(self, merge: bool = False) -> None:
+        """La jugada de la casilla activa cambió. ``merge``: el cambio es
+        automático y se deshace junto con el anterior (no es un paso propio)."""
+        self._sync_pinch_runners()
+        snapshot = self._snapshot_plays()
+        if snapshot != self._plays_snapshot:
+            if not merge or not self._undo:
+                self._undo.append((self._plays_snapshot, self._current))
+                del self._undo[:-UNDO_LIMIT]
+            self._redo.clear()  # un cambio nuevo descarta lo que se podía rehacer
+            self._plays_snapshot = snapshot
+        self.refresh()
+        self.stats_changed.emit()
+        self.current_changed.emit()
+
+    def _sync_pinch_runners(self) -> None:
+        """Corredores emergentes: la base no pasa de donde llegó el bateador (sin
+        embasarse no hay corredor) y la entrada del cambio del sustituto sigue
+        a la jugada: entra en esa entrada al asignarlo y se quita al quitarlo."""
+        old = {id(b): plays for b, _, plays in self._plays_snapshot}
+        for slot in self.team.lineup:
+            for batter in slot:
+                for inning, play in batter.plays.items():
+                    if not play.is_set:
+                        play.set_pinch_runner(None)
+                    else:
+                        play.fix_pinch_runner()
+                    before = old.get(id(batter), {}).get(inning, {}).get("pinch_runner")
+                    now = play.pinch_runner
+                    if before == now:
+                        continue
+                    if before is not None and before < len(slot):
+                        sub = slot[before]
+                        if sub.entered_inning == inning:
+                            sub.entered_inning = None
+                    if now is not None and now < len(slot):
+                        slot[now].entered_inning = inning
+
+    # ----------------------------------------------------------- deshacer
+    def _snapshot_plays(self) -> list:
+        """Jugadas (y entrada del cambio de cada jugador, que sigue al corredor
+        emergente) para deshacer / rehacer."""
+        return [
+            (batter, batter.entered_inning,
+             {i: play_to_dict(p) for i, p in batter.plays.items() if p.is_set})
+            for batter in self.team.batters()
+        ]
+
+    def can_undo(self) -> bool:
+        return bool(self._undo)
+
+    def can_redo(self) -> bool:
+        return bool(self._redo)
+
+    def undo(self) -> None:
+        """Regresa las jugadas a como estaban antes del último cambio."""
+        if self._undo:
+            snapshot, current = self._undo.pop()
+            self._redo.append((self._plays_snapshot, current))
+            self._restore(snapshot, current)
+
+    def redo(self) -> None:
+        """Vuelve a aplicar el último cambio deshecho."""
+        if self._redo:
+            snapshot, current = self._redo.pop()
+            self._undo.append((self._plays_snapshot, current))
+            self._restore(snapshot, current)
+
+    def _restore(self, snapshot: list, current: tuple[Batter, int] | None) -> None:
+        saved = {id(b): (entered, plays) for b, entered, plays in snapshot}
+        for batter in self.team.batters():
+            entered, plays = saved.get(id(batter), (batter.entered_inning, {}))
+            batter.entered_inning = entered
+            batter.plays = {i: play_from_dict(d) for i, d in plays.items()}
+        self._plays_snapshot = self._snapshot_plays()
+        if current is not None and self.slot_of(current[0]) is not None:
+            self.set_current(*current)  # vuelve a la casilla donde se hizo el cambio
+        else:
+            self.refresh()
+            self.current_changed.emit()
+        self.stats_changed.emit()
+
+    def can_clear(self) -> bool:
+        """Se puede limpiar cualquier casilla con jugada (captura libre)."""
+        cur = self.current()
+        if cur is None:
+            return False
+        play = cur[0].plays.get(cur[2])
+        return play is not None and play.is_set
+
+    def _on_position_changed(self, batter: Batter, text: str) -> None:
+        batter.position = text
+        self.data_changed.emit()
+
+    def apply_count(self, result: str) -> None:
+        """Se completó la cuenta del turno activo: "BB" (4 bolas) o "K" (3 strikes)."""
+        cur = self.current()
+        if cur is None or self.capture_lock():
+            return
+        batter, slot, inning = cur
+        if result == "BB":
+            apply_walk(self.team, self.states, slot, inning)
+        else:
+            batter.play(inning).set_result("K")
+        self.play_changed()
+        # Pasa solo al siguiente bateador (o a quien abre la siguiente entrada
+        # si fue el 3er out); en el último out del juego se queda donde está.
+        self.go(+1)
+
+    def _on_name_changed(self, batter: Batter, text: str) -> None:
+        batter.name = text  # se capitaliza al salir del campo (editingFinished)
+        # Si se escribe otro nombre, ya no es el jugador del roster.
+        player = self._roster_player(batter.player_id)
+        if batter.player_id is not None and (
+                player is None or cap_name(player.name).casefold() != cap_name(text).casefold()):
+            if player is not None or self.roster:
+                batter.player_id = None
+        self.data_changed.emit()
+        if batter is self._selected:
+            self.selection_changed.emit()
+        if self._current and self._current[0] is batter:
+            self.current_changed.emit()
+
+    def _on_entered_changed(self, batter: Batter, inning: int | None) -> None:
+        batter.entered_inning = inning
+        QTimer.singleShot(0, self.play_changed)
+
+
+class LineupPanel(QWidget):
+    """Captura de jugada + barra de acciones + scorecard del lineup."""
+
+    def __init__(self, team: TeamGame, embed_editor: bool = True,
+                 parent: QWidget | None = None):
+        """``embed_editor=False``: el panel de captura (``self.editor``) no se
+        coloca aquí; quien crea el panel lo pone donde quiera."""
+        super().__init__(parent)
+        self.table = LineupTable(team)
+        self.editor = PlayEditor()
+
+        # Solo icono (el texto va en el tooltip).
+        self.up_button = self._button("up", "Subir el registro seleccionado")
+        self.down_button = self._button("down", "Bajar el registro seleccionado")
+        self.add_button = self._button("swap", "Agregar un sustituto en este turno (entra / sale)")
+        self.remove_button = self._button("remove", "Quitar el sustituto seleccionado", REMOVE_COLOR)
+        self.remove_button.setObjectName("removeSubButton")
+        # Vista compacta: solo la entrada en juego en el scorecard; ◀ ▶ entre las jugadas.
+        # Solo icono: el de la vista a la que se cambia (→|← compacta, ←|→ completa).
+        self.slim_button = self._button("compact", COMPACT_TIP)
+        self.slim_button.setCheckable(True)
+        self.slim_button.toggled.connect(self.table.set_slim)
+        self.slim_button.toggled.connect(self._refresh_slim_button)
+        # Con todas las entradas a la vista el scorecard es ancho: el panel de
+        # captura va en columna (angosto); en la vista compacta, en renglones.
+        # Fuera del panel (columna izquierda de la principal) siempre va en columna.
+        self.editor.set_tall(True)
+        if embed_editor:
+            self.slim_button.toggled.connect(lambda on: self.editor.set_tall(not on))
+        # Game Stats: cada registro del lineup tiene su botón; abre la ventana
+        # con la foto y las estadísticas de ese jugador en el partido.
+        self.stats_window: PlayerStatsWindow | None = None
+        self.stats_batter: Batter | None = None  # jugador que muestra la ventana
+        self.table.stats_requested.connect(self.show_stats_window)
+        self.prev_inning_button = self._button("left", "Entrada anterior")
+        self.next_inning_button = self._button("right", "Entrada siguiente")
+        self.prev_inning_button.clicked.connect(
+            lambda: self.table.show_inning(self.table.view_inning - 1))
+        self.next_inning_button.clicked.connect(
+            lambda: self.table.show_inning(self.table.view_inning + 1))
+        self.up_button.clicked.connect(lambda: self.table.move_selected(-1))
+        self.down_button.clicked.connect(lambda: self.table.move_selected(+1))
+        self.add_button.clicked.connect(self.table.add_sub_to_selected)
+        self.remove_button.clicked.connect(self.table.remove_selected)
+
+        # Barra, alineada a la izquierda: Limpiar · Deshacer · Rehacer · Anterior ·
+        # Siguiente · Vista compacta · Subir · Bajar · Sustituto (entra/sale) · Quitar
+        # Los botones de la jugada y ◀ ▶ van en sus propios widgets.
+        self.embed_editor = embed_editor
+        ed = self.editor
+        self.play_buttons = QWidget(objectName="notationPage")
+        play_row = QHBoxLayout(self.play_buttons)
+        play_row.setContentsMargins(0, 0, 0, 0)
+        play_row.setSpacing(6)
+        for btn in (ed.clear_button, ed.undo_button, ed.redo_button, ed.prev_button,
+                    ed.next_button):
+            play_row.addWidget(btn)
+        self.inning_nav = QWidget(objectName="notationPage")
+        nav_row = QHBoxLayout(self.inning_nav)
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.setSpacing(4)
+        nav_row.addWidget(self.prev_inning_button)
+        nav_row.addWidget(self.next_inning_button)
+        bar = QHBoxLayout()
+        self._bar = bar
+        bar.setContentsMargins(4, 6, 4, 2)
+        bar.setSpacing(6)
+        bar.addWidget(self.play_buttons)
+        bar.addSpacing(12)
+        bar.addWidget(self.slim_button)
+        bar.addSpacing(12)
+        for btn in (self.up_button, self.down_button, self.add_button, self.remove_button):
+            bar.addWidget(btn)
+        bar.addStretch(1)  # todos los botones alineados a la izquierda
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addLayout(bar)
+        # Cuenta, debajo de Limpiar, en una sola fila: Bolas · Strikes · Outs y
+        # el aviso de la espera.
+        self.count_bar = QWidget(objectName="notationPage")
+        count_row = QHBoxLayout(self.count_bar)
+        count_row.setContentsMargins(4, 2, 4, 2)
+        count_row.setSpacing(0)
+        count_row.addWidget(ed.balls_count)
+        count_row.addSpacing(14)
+        count_row.addWidget(ed.strikes_count)
+        count_row.addSpacing(14)
+        # ◀ ▶ entre entradas (solo en vista compacta): después de los strikes.
+        count_row.addWidget(self.inning_nav)
+        self._nav_gap = QSpacerItem(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+        count_row.addItem(self._nav_gap)
+        count_row.addWidget(ed.outs_display)
+        count_row.addSpacing(12)
+        count_row.addWidget(ed.count_status)
+        count_row.addStretch(1)
+        self._count_slot = QVBoxLayout()
+        self._count_slot.setContentsMargins(0, 0, 0, 0)
+        self._count_slot.addWidget(self.count_bar)
+        layout.addLayout(self._count_slot)
+        # Fila de avisos (y de ◀ ▶ en la vista compacta, que flotan aquí).
+        turn_row = QHBoxLayout()
+        turn_row.setContentsMargins(6, 0, 4, 0)
+        ed.title.setContentsMargins(0, 2, 0, 6)  # margen solo cuando hay aviso
+        turn_row.setSpacing(0)
+        # La etiqueta del editor solo muestra avisos ("🔒 Batea ...", "Haz clic ..."), partidos en líneas
+        # para no imponer el ancho de la ventana en la vista compacta.
+        ed.title.setWordWrap(True)
+        turn_row.addWidget(ed.title, 1)
+        layout.addLayout(turn_row)
+        # Fila con 2 columnas: lineup / scorecard · captura de la jugada del turno.
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(8)
+        body.addWidget(self.table)
+        self._body = body
+        if embed_editor:
+            body.addWidget(self.editor, 1, Qt.AlignmentFlag.AlignTop)
+        else:
+            body.addStretch(1)
+        layout.addLayout(body, 1)
+
+        self.table.selection_changed.connect(self._refresh_bar)
+        self.table.current_changed.connect(self._refresh_editor)
+        self.editor.changed.connect(self.table.play_changed)
+        self.editor.navigate.connect(self.table.go)
+        self.editor.count_complete.connect(self.table.apply_count)
+        self.editor.dp_out_toggled.connect(self._on_dp_out_toggled)
+        self.editor.undo_button.clicked.connect(self.table.undo)
+        self.editor.redo_button.clicked.connect(self.table.redo)
+        self.table.slim_changed.connect(self._refresh_slim)
+        # Al cambiar el ancho de los números de fila o de las columnas, ◀ ▶ se realinean.
+        self.table.stats_changed.connect(self._refresh_stats)
+        self.table.current_changed.connect(self._refresh_stats)
+        self.table.data_changed.connect(self._refresh_stats)  # nombre / posición
+        self._refresh_bar()
+        self._refresh_stats()
+        self._refresh_editor()
+        self._refresh_slim()
+
+    def dock_editor(self) -> None:
+        """Pone la captura justo a la derecha de la tabla (vista compacta); para
+        sacarla basta con agregarla a otro layout."""
+        self._body.insertWidget(1, self.editor, 0, Qt.AlignmentFlag.AlignTop)
+        self.editor.show()
+
+    @staticmethod
+    def _button(icon: str, tip: str, color: str = "#ffffff") -> QPushButton:
+        btn = QPushButton(toolTip=tip, objectName="lineupAction")
+        btn.setIcon(make_icon(icon, color))
+        btn.setIconSize(QSize(13, 13))
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        return btn
+
+    def _refresh_slim_button(self, slim: bool) -> None:
+        """Icono y tooltip de la vista que se mostrará al presionar."""
+        self.slim_button.setIcon(make_icon("expand" if slim else "compact", "#ffffff"))
+        self.slim_button.setToolTip(FULL_TIP if slim else COMPACT_TIP)
+
+    def show_stats_window(self, batter: Batter) -> None:
+        """Abre (o trae al frente) la ventana Game Stats con ``batter``."""
+        self.stats_batter = batter
+        if self.stats_window is None:
+            # Hija del panel: se cierra con él (p. ej. al empezar un juego nuevo).
+            self.stats_window = PlayerStatsWindow(STATS, stat_text, self)
+            self.stats_window.on_photo_changed = self.table.data_changed.emit
+        self._refresh_stats()
+        self.stats_window.show()
+        self.stats_window.raise_()
+        self.stats_window.activateWindow()
+
+    def _refresh_stats(self) -> None:
+        if self.stats_window is None:
+            return
+        batter = self.stats_batter
+        slot = next((i for i, s in enumerate(self.table.team.lineup)
+                     if any(b is batter for b in s)), None)
+        if slot is None:  # se quitó del lineup (sustituto)
+            self.stats_window.set_player(None)
+            return
+        info = "  ·  ".join(x for x in (
+            batter.position, f"Turno {slot + 1}", self.table.team.name) if x)
+        self.stats_window.set_player(batter, batter_line(batter, self.table.states, self.table.team),
+                                     info)
+
+    def _refresh_slim(self) -> None:
+        table = self.table
+        self.inning_nav.setVisible(table.slim)
+        self._nav_gap.changeSize(14 if table.slim else 0, 0, QSizePolicy.Policy.Fixed,
+                                 QSizePolicy.Policy.Minimum)
+        self.count_bar.layout().invalidate()
+        self.prev_inning_button.setEnabled(table.view_inning > 1)
+        self.next_inning_button.setEnabled(table.view_inning < table.last_inning())
+        self.prev_inning_button.setToolTip(f"Entrada anterior (viendo la {table.view_inning}ª)")
+        self.next_inning_button.setToolTip(f"Entrada siguiente (viendo la {table.view_inning}ª)")
+
+    def _refresh_bar(self) -> None:
+        pos = self.table.selected_position()
+        self.up_button.setEnabled(self.table.can_move(-1))
+        self.down_button.setEnabled(self.table.can_move(+1))
+        self.add_button.setEnabled(pos is not None)
+        self.remove_button.setEnabled(self.table.can_remove())
+
+    def _on_dp_out_toggled(self, checked: bool) -> None:
+        """Botón DP en el turno del corredor: lo enlaza (o desenlaza) como el
+        otro out del DP del bateador posterior."""
+        cur = self.table.current()
+        if cur is None:
+            return
+        _, slot, inning = cur
+        team, states = self.table.team, self.table.states
+        if checked:
+            dp_slot = dp_batter_for(team, states, slot, inning)
+            if dp_slot is not None:
+                team.active_batter(dp_slot, inning).play(inning).dp_runner = slot
+        else:
+            for s in range(LINEUP_SIZE):
+                play = team.active_batter(s, inning).plays.get(inning)
+                if play is not None and play.result == "DP" and play.dp_runner == slot:
+                    play.dp_runner = None
+        self.table.play_changed()
+
+    def _pinch_runner_options(self, batter: Batter, slot: int,
+                              inning: int) -> list[tuple[int, str]]:
+        """Sustitutos del turno que pueden correr de emergente por ``batter`` en
+        esa entrada: los que van después de él y aún no entraban al juego (o
+        entraron justo ahí de corredor)."""
+        subs = self.table.team.lineup[slot]
+        own = next(i for i, b in enumerate(subs) if b is batter)
+        play = batter.plays.get(inning)
+        current = play.pinch_runner if play is not None else None
+        return [
+            (i, sub.name or f"Sustituto {i}")
+            for i, sub in enumerate(subs) if i > own and (
+                i == current or sub.entered_inning is None or sub.entered_inning > inning)
+        ]
+
+    def _refresh_editor(self) -> None:
+        cur = self.table.current()
+        if cur is None:
+            self.editor.set_target(None)
+            self.editor.undo_button.setEnabled(self.table.can_undo())
+            self.editor.redo_button.setEnabled(self.table.can_redo())
+            return
+        batter, slot, inning = cur
+        title = ""  # turno, nombre y entrada se ven en la tabla de estadísticas
+        play = batter.play(inning)
+        dp_runners = []
+        if play.result == "DP":
+            team = self.table.team
+            candidates = dp_candidates(team, self.table.states, slot, inning)
+            if play.dp_runner is None and len(candidates) == 1:
+                # Un solo corredor en base: él fue el otro out.
+                play.dp_runner = next(iter(candidates))
+                self.table.play_changed(merge=True)  # vuelve a llamar a _refresh_editor
+                return
+            for s, base in candidates.items():
+                dp_runners.append((s, f"{BASE_NAMES[base]} · {team.runner_name(s, inning)}"))
+        locked = self.table.capture_lock()
+        if locked and self.table.game_outs is not None:
+            # No batea este equipo: los outs del juego, igual que el marcador.
+            outs = self.table.game_outs()
+        else:
+            # Outs de la entrada tras la jugada de la casilla (sin jugada = los que hay).
+            state = self.table.states[inning - 1]
+            runner_out = play.result == "DP" and play.dp_runner in state.dp_outs
+            outs = min(state.outs_before(slot) + play.outs + runner_out, 3)
+        self.editor.set_target(
+            play,
+            title,
+            outs_before=outs,
+            can_prev=self.table.can_go(-1),
+            can_next=self.table.can_go(+1),
+            locked=locked,
+            dp_runners=dp_runners,
+            dp_available=dp_batter_for(self.table.team, self.table.states, slot, inning) is not None,
+            can_clear=self.table.can_clear(),
+            pinch_runners=self._pinch_runner_options(batter, slot, inning),
+        )
+        self.editor.undo_button.setEnabled(self.table.can_undo())
+        self.editor.redo_button.setEnabled(self.table.can_redo())

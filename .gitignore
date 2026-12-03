@@ -1,0 +1,20 @@
+# Entornos y cachés de Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Ejecutables generados (packaging/*/build): se publican aparte, no en el repo
+dist/
+build/
+*.spec
+
+# Lo escribe el build en la copia temporal; no va en el código
+boxscore/_build_info.py
+
+# Partido y rosters guardados localmente (datos de prueba / del usuario)
+partido.json
+rosters.json
+*.danado.json
+portable

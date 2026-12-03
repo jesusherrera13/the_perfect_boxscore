@@ -1,0 +1,302 @@
+"""Cliente de la API de El Juego Perfecto (``/api/boxscore/*``).
+
+La app se identifica con el encabezado ``X-Client: the-perfect-boxscore``; el
+login (usuario o correo + contraseña) devuelve un token de Sanctum que se manda
+como ``Authorization: Bearer`` en las demás consultas.
+
+La URL base se puede cambiar con la variable de entorno ``PBS_API_URL`` (por
+ejemplo ``http://127.0.0.1:8000/api`` para el backend local).
+"""
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+
+from boxscore.app_info import APP_NAME, APP_VERSION, SITE_URL
+
+CLIENT_HEADER = "X-Client"
+CLIENT_ID = "the-perfect-boxscore"
+TIMEOUT_S = 15
+
+
+def default_base_url() -> str:
+    return os.environ.get("PBS_API_URL", f"{SITE_URL}/api").rstrip("/")
+
+
+class ApiError(Exception):
+    """Error de la API con un mensaje para mostrar al usuario."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+# ------------------------------------------------------------------ datos
+@dataclass
+class RosterPlayer:
+    player_id: int
+    name: str
+    number: str = ""
+    position: str = ""
+
+    @classmethod
+    def from_dict(cls, d: dict) -> RosterPlayer:
+        return cls(int(d["player_id"]), str(d.get("name") or ""),
+                   str(d.get("number") or ""), str(d.get("position") or ""))
+
+    def to_dict(self) -> dict:
+        return {"player_id": self.player_id, "name": self.name,
+                "number": self.number, "position": self.position}
+
+    def label(self) -> str:
+        """'#7 Jesús Herrera (2B)' para la lista del scorecard."""
+        num = f"#{self.number} " if self.number else ""
+        pos = f" ({self.position})" if self.position else ""
+        return f"{num}{self.name}{pos}"
+
+
+@dataclass
+class TeamInfo:
+    id: int
+    name: str
+    short_name: str = ""
+    abreviation: str = ""
+
+    @classmethod
+    def from_dict(cls, d: dict) -> TeamInfo:
+        return cls(int(d["id"]), str(d.get("name") or ""),
+                   str(d.get("short_name") or ""), str(d.get("abreviation") or ""))
+
+
+@dataclass
+class Tournament:
+    id: int
+    name: str
+    start_date: str = ""
+    total_innings: int | None = None
+
+    @classmethod
+    def from_dict(cls, d: dict) -> Tournament:
+        innings = d.get("total_innings")
+        return cls(int(d["id"]), str(d.get("name") or ""), str(d.get("start_date") or ""),
+                   None if innings is None else int(innings))
+
+
+@dataclass
+class GameInfo:
+    id: int
+    tournament_id: int
+    away: TeamInfo
+    home: TeamInfo
+    game_date: str = ""
+    status_name: str = ""
+    game_number: int = 0
+    away_errors: int | None = None
+    home_errors: int | None = None
+
+    @classmethod
+    def from_dict(cls, d: dict) -> GameInfo:
+        def opt(key):
+            return None if d.get(key) is None else int(d[key])
+        return cls(int(d["id"]), int(d.get("tournament_id") or 0),
+                   TeamInfo.from_dict(d["away_team"]), TeamInfo.from_dict(d["home_team"]),
+                   str(d.get("game_date") or ""), str(d.get("status_name") or ""),
+                   int(d.get("game_number") or 0), opt("away_errors"), opt("home_errors"))
+
+    def label(self) -> str:
+        """'J1 · 2026-12-05 19:00 · Venados @ Tomateros (Final)'."""
+        number = f"J{self.game_number} · " if self.game_number else ""
+        when = f"{self.game_date} · " if self.game_date else ""
+        status = f" ({self.status_name})" if self.status_name else ""
+        return f"{number}{when}{self.away.name} @ {self.home.name}{status}"
+
+
+STAT_KEYS = ["pa", "ab", "r", "h", "doubles", "triples", "hr", "rbi", "bb", "k", "hbp", "sf", "sh",
+             "sb", "lob"]
+
+# Códigos de jugada de EJPMX -> los del scorecard (ponches: S tirándole, C cantado).
+SERVER_RESULTS = {"KS": "K", "KC": "ꓘ", "KDS": "K+", "KDC": "ꓘ+"}
+
+
+@dataclass
+class PlayInfo:
+    """Turno al bat capturado en el servidor (game_plate_appearances)."""
+
+    inning: int
+    result: str
+    notation: str = ""
+    rbi: int = 0
+    bases: int = 0
+    scored: bool = False
+    out_on_base: bool = False
+    sequence: int = 1
+    out_type: str = ""       # PK revire, PC pisa y corre
+    out_notation: str = ""
+    stolen_bases: set[int] = field(default_factory=set)
+    dp_notation: str = ""
+
+    @classmethod
+    def from_dict(cls, d: dict) -> PlayInfo:
+        result = str(d.get("result") or "")
+        steals = {int(c) for c in str(d.get("stolen_bases") or "") if c in "234"}
+        return cls(int(d["inning"]), SERVER_RESULTS.get(result, result),
+                   str(d.get("notation") or ""), int(d.get("rbi") or 0), int(d.get("bases") or 0),
+                   bool(d.get("scored")), bool(d.get("out_on_base")), int(d.get("sequence") or 1),
+                   str(d.get("out_type") or ""), str(d.get("out_notation") or ""), steals,
+                   str(d.get("dp_notation") or ""))
+
+
+@dataclass
+class BattingLine:
+    """Renglón de estadísticas de un jugador en el partido (del servidor).
+    ``player_id`` None = renglón sin jugador del roster (nombre provisional)."""
+
+    player_id: int | None
+    name: str
+    number: str = ""
+    batting_order: int | None = None
+    sub_order: int = 0
+    position: str = ""
+    stats: dict[str, int] = field(default_factory=dict)
+    entered_inning: int | None = None
+    plays: list[PlayInfo] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> BattingLine:
+        order, entered = d.get("batting_order"), d.get("entered_inning")
+        return cls(None if d.get("player_id") is None else int(d["player_id"]),
+                   str(d.get("name") or ""), str(d.get("number") or ""),
+                   None if order is None else int(order), int(d.get("sub_order") or 0),
+                   str(d.get("position") or ""),
+                   {k: int(d.get(k) or 0) for k in STAT_KEYS},
+                   None if entered is None else int(entered),
+                   [PlayInfo.from_dict(p) for p in d.get("plays", [])])
+
+
+@dataclass
+class GameSide:
+    team: TeamInfo
+    roster: list[RosterPlayer]
+    batting: list[BattingLine]
+
+    @classmethod
+    def from_dict(cls, d: dict) -> GameSide:
+        return cls(TeamInfo.from_dict(d["team"]),
+                   [RosterPlayer.from_dict(p) for p in d.get("roster", [])],
+                   [BattingLine.from_dict(b) for b in d.get("batting", [])])
+
+
+@dataclass
+class GameDetail:
+    info: GameInfo
+    away: GameSide
+    home: GameSide
+
+    @classmethod
+    def from_dict(cls, d: dict) -> GameDetail:
+        return cls(GameInfo.from_dict(d), GameSide.from_dict(d["away"]), GameSide.from_dict(d["home"]))
+
+
+@dataclass
+class Session:
+    token: str
+    user_id: int
+    user_name: str
+    email: str = ""
+
+
+# ------------------------------------------------------------------ cliente
+class EjpClient:
+    """Llamadas HTTP a la API (síncronas, con tiempo de espera)."""
+
+    def __init__(self, base_url: str | None = None):
+        self.base_url = (base_url or default_base_url()).rstrip("/")
+        self.session: Session | None = None
+
+    @property
+    def logged_in(self) -> bool:
+        return self.session is not None
+
+    def _request(self, method: str, path: str, body: dict | None = None) -> dict:
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": f"{APP_NAME.replace(' ', '')}/{APP_VERSION}",
+            CLIENT_HEADER: CLIENT_ID,
+        }
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if self.session is not None:
+            headers["Authorization"] = f"Bearer {self.session.token}"
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers,
+                                     method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            raise ApiError(self._error_message(exc), exc.code) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise ApiError(f"No se pudo conectar con {self.base_url}:\n{reason}") from None
+        try:
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            raise ApiError("El servidor respondió algo que no es JSON.") from None
+
+    def _error_message(self, exc: urllib.error.HTTPError) -> str:
+        message = ""
+        try:
+            payload = json.loads(exc.read().decode("utf-8"))
+            message = payload.get("message", "")
+            errors = payload.get("errors") or {}
+            if errors:
+                message = next(iter(errors.values()))[0]
+        except (ValueError, AttributeError, IndexError, TypeError, OSError):
+            pass
+        if exc.code == 401 and self.session is not None:
+            self.session = None  # token vencido o revocado
+            return "La sesión expiró. Vuelve a iniciar sesión."
+        if exc.code == 429:
+            return "Demasiados intentos. Espera un minuto e inténtalo de nuevo."
+        return message or f"Error {exc.code} del servidor."
+
+    # ---------------------------------------------------------------- sesión
+    def login(self, usuario: str, password: str) -> Session:
+        self.session = None
+        data = self._request("POST", "/boxscore/login",
+                             {"usuario": usuario, "password": password})
+        user = data.get("user") or {}
+        if not data.get("token"):
+            raise ApiError(data.get("message") or "El servidor no devolvió el token.")
+        self.session = Session(str(data["token"]), int(user.get("id") or 0),
+                               str(user.get("name") or usuario), str(user.get("email") or ""))
+        return self.session
+
+    def logout(self) -> None:
+        if self.session is None:
+            return
+        try:
+            self._request("POST", "/boxscore/logout", {})
+        except ApiError:
+            pass  # sin red: el token vence solo
+        self.session = None
+
+    # ------------------------------------------------------------- consultas
+    def tournaments(self) -> list[Tournament]:
+        return [Tournament.from_dict(t) for t in self._request("GET", "/boxscore/tournaments").get("data", [])]
+
+    def games(self, tournament_id: int) -> list[GameInfo]:
+        data = self._request("GET", f"/boxscore/tournaments/{int(tournament_id)}/games")
+        return [GameInfo.from_dict(g) for g in data.get("data", [])]
+
+    def rosters(self, tournament_id: int) -> list[tuple[TeamInfo, list[RosterPlayer]]]:
+        data = self._request("GET", f"/boxscore/tournaments/{int(tournament_id)}/rosters")
+        return [(TeamInfo.from_dict(t), [RosterPlayer.from_dict(p) for p in t.get("players", [])])
+                for t in data.get("data", [])]
+
+    def game(self, game_id: int) -> GameDetail:
+        return GameDetail.from_dict(self._request("GET", f"/boxscore/games/{int(game_id)}")["data"])

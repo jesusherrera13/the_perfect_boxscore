@@ -1,0 +1,618 @@
+from __future__ import annotations
+
+import shutil
+import tempfile
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QObject, QPoint, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QKeySequence
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QHBoxLayout,
+    QMainWindow,
+    QMessageBox,
+    QSizePolicy,
+    QSpacerItem,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from boxscore.app_info import APP_NAME, APP_VERSION, SITE_URL, build_text
+from boxscore.ejp_api import ApiError, EjpClient, GameDetail, GameSide
+from boxscore.models import HITS, ON_BASE, OTHER, OUTS, Batter, PlateAppearance, TeamGame
+from boxscore.pdf_export import default_file_name, export_pdf
+from boxscore.scorecard import game_situation, pending_cell
+from boxscore.rosters import FILE_NAME as ROSTERS_FILE, RosterStore
+from boxscore.storage import GameStorage, SavedGame, current_cell
+from boxscore.widgets.game_selector import GameSelector, GameStatsDialog
+from boxscore.widgets.line_score import DEFAULT_SCOREBOARD_MODE, LineScoreHeader
+from boxscore.widgets.lineup_table import LineupPanel
+from boxscore.widgets.login_dialog import LoginDialog
+from boxscore.widgets.pdf_preview import PdfPreviewWindow
+from boxscore.widgets.scoreboard_window import ScoreboardWindow
+from boxscore.widgets.scorecard_window import ScorecardWindow
+
+AWAY_TAB, HOME_TAB = 0, 1
+
+
+SAVE_DELAY_MS = 300  # agrupa ráfagas de cambios en una sola escritura
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, storage: GameStorage | None = None, client: EjpClient | None = None,
+                 rosters: RosterStore | None = None) -> None:
+        """``storage`` = dónde se guarda el partido (None = sin persistencia).
+        ``client`` = API de eljuegoperfecto.com; ``rosters`` = rosters guardados
+        en la computadora (por omisión, junto al partido)."""
+        super().__init__()
+        self.client = client or EjpClient()
+        if rosters is None:
+            rosters = (RosterStore(storage.path.with_name(ROSTERS_FILE)) if storage is not None
+                       else RosterStore(persist=False))
+        self.rosters = rosters
+        self._game_ref: tuple[int | None, int | None] = (None, None)  # (torneo, partido)
+        self._game_detail: GameDetail | None = None  # último partido consultado
+        self._last_user = ""
+        self.setWindowTitle(APP_NAME)
+        # Archivo va primero en la barra de menús.
+        self.file_menu = self.menuBar().addMenu("Archivo")
+        self.login_action = self.file_menu.addAction("Login…", self.show_login)
+        self.login_action.setShortcut(QKeySequence("Ctrl+L"))
+        self.logout_action = self.file_menu.addAction("Cerrar sesión", self.logout)
+        self.logout_action.setEnabled(False)
+        self.file_menu.addSeparator()
+        self.quit_action = self.file_menu.addAction("Salir", self.close)
+        self.quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        help_menu = self.menuBar().addMenu("Ayuda")
+        self.about_action = help_menu.addAction("Acerca de", self.show_about)
+
+        self.storage = storage
+        self.scoreboard: ScoreboardWindow | None = None
+        self._pdf_dir: str | None = None  # última carpeta usada al exportar
+        self.pdf_preview: PdfPreviewWindow | None = None
+        # PDFs de la vista previa (se borran al cerrar la app).
+        self._preview_dir = tempfile.TemporaryDirectory(
+            prefix="perfect_boxscore_", ignore_cleanup_errors=True)
+        self._save_timer = QTimer(self, singleShot=True, interval=SAVE_DELAY_MS)
+        self._save_timer.timeout.connect(self.save)
+        # Fila 1: datos del juego (equipos, exportar, OBS).
+        # Fila 2: pestañas de los equipos con su scorecard | captura de la jugada.
+        self.scorecard = ScorecardWindow(embedded=True)
+        self.tabs = self.scorecard.tabs  # pestañas de equipo
+        # Captura de la jugada del equipo de la pestaña activa.
+        self.editor_stack = QStackedWidget(objectName="editorStack")
+        self.tabs.currentChanged.connect(self.editor_stack.setCurrentIndex)
+        self.tabs.currentChanged.connect(lambda *_: QTimer.singleShot(0, self._align_editor))
+        self.header: LineScoreHeader | None = None
+        self.compact = False
+        central = QWidget()
+        self.rows_layout = QVBoxLayout(central)
+        self.rows_layout.setSpacing(8)
+        # Torneo / Partido de eljuegoperfecto.com, arriba del marcador (con sesión).
+        self.selector = GameSelector()
+        self.selector.tournament_selected.connect(self.select_tournament)
+        self.selector.game_selected.connect(self.select_game)
+        self.selector.stats_requested.connect(self.show_game_stats)
+        self.selector.hide()
+        self.rows_layout.addWidget(self.selector)
+        columns = QHBoxLayout()
+        self.columns = columns
+        columns.setSpacing(12)
+        columns.addWidget(self.scorecard)
+        self.right_column = QVBoxLayout()
+        # La captura empieza a la altura de la tabla de jugadores (_align_editor).
+        self._editor_offset = QSpacerItem(0, 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.right_column.addItem(self._editor_offset)
+        self.right_column.addWidget(self.editor_stack)
+        self.right_column.addStretch(1)
+        columns.addLayout(self.right_column)
+        columns.addStretch(1)  # la captura queda junto a la tabla
+        self.rows_layout.addLayout(columns, 1)
+        self.setCentralWidget(central)
+        if storage is not None:
+            self.tabs.currentChanged.connect(self._schedule_save)
+        self._build((storage.load() if storage else None) or SavedGame())
+        self.resize(self.sizeHint().width(), 900)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show):
+            self._align_editor()
+        return super().eventFilter(obj, event)
+
+    def _align_editor(self) -> None:
+        """Baja la captura para que empiece a la altura de la tabla del equipo activo."""
+        panel = self.home_panel if self.tabs.currentIndex() == HOME_TAB else self.away_panel
+        table = panel.table
+        if not table.isVisible():
+            return
+        offset = max(table.mapTo(self.scorecard, QPoint(0, 0)).y(), 0)
+        if self._editor_offset.sizeHint().height() != offset:
+            self._editor_offset.changeSize(0, offset, QSizePolicy.Policy.Minimum,
+                                           QSizePolicy.Policy.Fixed)
+            self.right_column.invalidate()
+
+    def about_text(self) -> str:
+        return (f"<h3>{APP_NAME}</h3>"
+                f"<p>Versión {APP_VERSION}</p>"
+                f'<p><a href="{SITE_URL}">{SITE_URL}</a></p>'
+                f"<p>{build_text()}</p>")
+
+    def show_about(self) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle(f"Acerca de {APP_NAME}")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        box.setText(self.about_text())
+        box.exec()
+
+    def _build(self, saved: SavedGame) -> None:
+        """Arma marcador y scorecards a partir del partido (nuevo o guardado).
+
+        Arriba, los datos del juego; abajo, el scorecard de cada equipo en
+        pestañas (izquierda) y la captura de la jugada (derecha)."""
+        self.away = saved.away
+        self.home = saved.home
+        self._game_ref = (saved.tournament_id, saved.game_id)
+
+        if self.header is not None:  # "Nuevo juego": se reemplaza el de antes
+            self.rows_layout.removeWidget(self.header)
+            self.header.deleteLater()
+        self.header = LineScoreHeader(self.away, self.home)
+        self.rows_layout.insertWidget(self.rows_layout.indexOf(self.selector) + 1, self.header)
+        self.away_panel = LineupPanel(self.away, embed_editor=False)
+        self.home_panel = LineupPanel(self.home, embed_editor=False)
+        self.away_table = self.away_panel.table
+        self.home_table = self.home_panel.table
+        for table in (self.away_table, self.home_table):  # al moverse, se realinea la captura
+            table.installEventFilter(self)
+        self._apply_rosters()
+        self.scorecard.set_panels(self.away_panel, self.home_panel)
+        while self.editor_stack.count():
+            old = self.editor_stack.widget(0)
+            self.editor_stack.removeWidget(old)
+            old.deleteLater()
+        self.editor_stack.addWidget(self.away_panel.editor)
+        self.editor_stack.addWidget(self.home_panel.editor)
+        self.header.team_name_changed.connect(self._update_tab_titles)
+        self.header.new_game_requested.connect(self._confirm_new_game)
+        self.header.scoreboard_requested.connect(self.show_scoreboard)
+        if self.scoreboard is not None:  # el botón del modo abierto sigue marcado
+            self.header.obs_buttons[self.scoreboard.mode].setChecked(True)
+        self.header.pdf_requested.connect(self.show_pdf_preview)
+        self.header.team_name_changed.connect(lambda *_: self._refresh_editors())
+        self.header.team_name_changed.connect(lambda *_: self._apply_rosters())
+        self._update_tab_titles(self.away.name, self.home.name)
+        # Solo se captura en el scorecard del equipo al bat: al cerrar una media
+        # entrada se desbloquea el otro equipo.
+        self.away_table.game_outs = self.home_table.game_outs = self._game_outs
+        self.away_table.stats_changed.connect(self.home_panel._refresh_editor)
+        self.home_table.stats_changed.connect(self.away_panel._refresh_editor)
+        self.away_panel._refresh_editor()
+        self.home_panel._refresh_editor()
+        # R/H/E, entrada, bases y cuenta en el recuadro de datos del partido.
+        for table in (self.away_table, self.home_table):
+            table.stats_changed.connect(self._refresh_header)
+            table.current_changed.connect(self._refresh_header)
+        for panel in (self.away_panel, self.home_panel):
+            panel.editor.balls_count.valueChanged.connect(self._refresh_header)
+            panel.editor.strikes_count.valueChanged.connect(self._refresh_header)
+        self.header.errors_changed.connect(self._refresh_header)
+        # Vista compacta / completa (los dos equipos van sincronizados).
+        self.away_panel.slim_button.toggled.connect(self._set_compact)
+
+        self._restore(saved)
+        self._set_compact(self.away_table.slim)  # tras "Nuevo juego" vuelve a la del panel
+        self._refresh_header()
+        self.editor_stack.setCurrentIndex(self.tabs.currentIndex())
+        if self.scoreboard is not None:
+            self.scoreboard.bind(self)  # tras "Nuevo juego" se conecta al partido nuevo
+        if self.storage is not None:
+            for table in (self.away_table, self.home_table):
+                for signal in (table.stats_changed, table.current_changed, table.data_changed):
+                    signal.connect(self._schedule_save)
+            self.header.team_name_changed.connect(self._schedule_save)
+            self.header.errors_changed.connect(self._schedule_save)
+            self.header.team_color_changed.connect(self._schedule_save)
+
+    # ------------------------------------------------- eljuegoperfecto.com
+    def _update_title(self) -> None:
+        session = self.client.session
+        self.setWindowTitle(f"{APP_NAME} — {session.user_name}" if session else APP_NAME)
+
+    def _api(self, call, *args):
+        """Llama a la API con cursor de espera. Ante un error avisa y regresa
+        None; si la sesión expiró, deja la app como sin sesión."""
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            result = call(*args)
+        except ApiError as exc:
+            QGuiApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            if self.client.session is None:
+                self._set_logged_in(False)
+            return None
+        QGuiApplication.restoreOverrideCursor()
+        return result
+
+    def show_login(self) -> None:
+        dialog = LoginDialog(self.client, self, usuario=self._last_user)
+        if dialog.exec() != LoginDialog.DialogCode.Accepted:
+            return
+        self._last_user = dialog.user_edit.text().strip()
+        self._set_logged_in(True)
+        self.load_tournaments()
+
+    def logout(self) -> None:
+        self.client.logout()
+        self._set_logged_in(False)
+
+    def _set_logged_in(self, logged: bool) -> None:
+        self.login_action.setEnabled(not logged)
+        self.logout_action.setEnabled(logged)
+        self.selector.setVisible(logged)
+        if not logged:
+            self.selector.set_tournaments([])
+            self._game_detail = None
+        self._update_title()
+
+    def load_tournaments(self) -> None:
+        tournaments = self._api(self.client.tournaments)
+        if tournaments is None:
+            return
+        tournament_id, game_id = self._game_ref
+        known = tournament_id in {t.id for t in tournaments}
+        self.selector.set_tournaments(tournaments, tournament_id if known else None)
+        if known:  # el partido abierto viene de un torneo: se preselecciona
+            self.select_tournament(tournament_id, keep_game=game_id)
+
+    def select_tournament(self, tournament_id: int | None, keep_game: int | None = None) -> None:
+        """Carga los partidos del torneo y guarda sus rosters en la computadora."""
+        if tournament_id is None:
+            self.selector.set_games([])
+            return
+        games = self._api(self.client.games, tournament_id)
+        if games is None:
+            return
+        self.selector.set_games(games, keep_game)
+        rosters = self._api(self.client.rosters, tournament_id)
+        if rosters:
+            for team, players in rosters:
+                self.rosters.update(team.id, team.name, players)
+            self._save_rosters()
+            self._apply_rosters()
+
+    def select_game(self, game_id: int | None) -> None:
+        """Trae el partido: equipos, rosters, lineup y estadísticas."""
+        if game_id is None:
+            return
+        detail = self._api(self.client.game, game_id)
+        if detail is None:
+            self.selector.select_game(self._game_ref[1])
+            return
+        for side in (detail.away, detail.home):
+            if side.roster:
+                self.rosters.update(side.team.id, side.team.name, side.roster)
+        self._save_rosters()
+        self._game_detail = detail
+        if self._game_ref[1] == detail.info.id:  # ya es el partido abierto
+            self._apply_rosters()
+            self.statusBar().showMessage("Rosters y estadísticas actualizados.", 6000)
+            return
+        if self._has_captured_data() and QMessageBox.question(
+                self, "Cargar partido",
+                f"Se reemplazará el partido actual por:\n{detail.info.label()}\n\n"
+                "Lo capturado se perderá. ¿Continuar?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            self.selector.select_game(self._game_ref[1])
+            return
+        self.load_game(detail)
+
+    def load_game(self, detail: GameDetail) -> None:
+        """Arma el partido con los equipos y el lineup que trae el servidor."""
+        self._save_timer.stop()
+        saved = SavedGame(away=game_team(detail.away, detail.info.away_errors),
+                          home=game_team(detail.home, detail.info.home_errors),
+                          tournament_id=detail.info.tournament_id or self.selector.tournament_id(),
+                          game_id=detail.info.id)
+        self._build(saved)
+        self.selector.select_game(detail.info.id)
+        self.save()
+        loaded = len(detail.away.batting) + len(detail.home.batting)
+        self.statusBar().showMessage(
+            f"Partido cargado: {detail.info.label()}"
+            + (f" · {loaded} jugadores con estadísticas" if loaded else ""), 8000)
+
+    def show_game_stats(self) -> None:
+        game_id = self.selector.game_id()
+        if game_id is None:
+            return
+        detail = self._game_detail
+        if detail is None or detail.info.id != game_id:
+            detail = self._api(self.client.game, game_id)
+            if detail is None:
+                return
+            self._game_detail = detail
+        GameStatsDialog(detail, self).exec()
+
+    def _has_captured_data(self) -> bool:
+        for team in (self.away, self.home):
+            for batter in team.batters():
+                if batter.name.strip() or any(p.is_set for p in batter.plays.values()):
+                    return True
+        return False
+
+    def _save_rosters(self) -> None:
+        try:
+            self.rosters.save()
+        except OSError as exc:
+            self.statusBar().showMessage(f"No se pudieron guardar los rosters: {exc}", 8000)
+
+    def _apply_rosters(self) -> None:
+        """Cada scorecard ofrece el roster guardado de su equipo."""
+        for team, table in ((self.away, self.away_table), (self.home, self.home_table)):
+            players = self.rosters.players(team.team_id, team.name)
+            if players != table.roster:
+                table.set_roster(players)
+
+    # ------------------------------------------------------------ nuevo juego
+    def _confirm_new_game(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Nuevo juego",
+            "Se borrará el partido actual (jugadas, lineups y marcador).\n"
+            "¿Empezar un juego nuevo?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.new_game()
+
+    def new_game(self) -> None:
+        """Descarta el partido actual y arma uno en blanco."""
+        self._save_timer.stop()
+        if self.storage is not None:
+            self.storage.clear()
+        self._build(SavedGame())
+
+    # ------------------------------------------------------------ persistencia
+    def _restore(self, saved: SavedGame) -> None:
+        """Regresa a la pestaña en que se dejó el partido y pone cada equipo en
+        el turno donde va el juego (siguiente bateador por capturar). Si el
+        juego ya terminó, vuelve a la última casilla activa guardada."""
+        for key, table in (("away", self.away_table), ("home", self.home_table)):
+            pending = pending_cell(table.states)
+            if pending is not None:
+                slot, inning = pending
+                target = (table.team.active_batter(slot, inning), inning)
+            else:
+                cell = saved.current.get(key)
+                target = cell.resolve(table.team) if cell else None
+            if target is not None:
+                table.set_current(*target)
+        self.tabs.setCurrentIndex(saved.tab if saved.tab in (AWAY_TAB, HOME_TAB) else AWAY_TAB)
+
+    def snapshot(self) -> SavedGame:
+        current = {}
+        for key, table in (("away", self.away_table), ("home", self.home_table)):
+            cur = table.current()
+            current[key] = current_cell(table.team, cur[0], cur[2]) if cur else None
+        return SavedGame(away=self.away, home=self.home, current=current,
+                         tab=self.tabs.currentIndex(), tournament_id=self._game_ref[0],
+                         game_id=self._game_ref[1])
+
+    def _schedule_save(self, *_) -> None:
+        self._save_timer.start()
+
+    def save(self) -> None:
+        if self.storage is None:
+            return
+        self._save_timer.stop()
+        try:
+            self.storage.save(self.snapshot())
+        except OSError as exc:
+            self.statusBar().showMessage(f"No se pudo guardar el partido: {exc}", 8000)
+
+    # -------------------------------------------------------------------- PDF
+    def show_pdf_preview(self, innings: bool = True) -> None:
+        """Genera el PDF en un archivo temporal y lo muestra en una ventana de
+        vista previa; desde ahí se guarda (el mismo archivo que se ve).
+
+        ``innings``: True = PDF Scorecard (con entradas), False = PDF Scoreboard.
+        """
+        kind = "Scorecard" if innings else "Scoreboard"
+        path = Path(self._preview_dir.name) / default_file_name(self.away, self.home, innings)
+        if self.pdf_preview is not None:
+            self.pdf_preview.close()
+        try:
+            export_pdf(path, self.away, self.home, innings)
+        except OSError as exc:
+            QMessageBox.warning(self, "Vista previa", f"No se pudo generar el PDF:\n{exc}")
+            return
+        preview = PdfPreviewWindow(
+            path, f"PDF {kind}", lambda: self.export_pdf(innings, source=path, open_after=False), self)
+        preview.destroyed.connect(
+            lambda *_: setattr(self, "pdf_preview", None) if self.pdf_preview is preview else None)
+        self.pdf_preview = preview
+        preview.show()
+        preview.raise_()
+        preview.activateWindow()
+
+    def export_pdf(self, innings: bool = True, source: Path | None = None,
+                   open_after: bool = True) -> None:
+        """Pide dónde guardar y guarda el PDF (y lo abre si ``open_after``).
+
+        ``innings``: True = PDF Scorecard (con entradas), False = PDF Scoreboard.
+        ``source``: PDF ya generado (el de la vista previa) que solo se copia.
+        """
+        kind = "scorecards" if innings else "scoreboard"
+        folder = self._pdf_dir or QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DocumentsLocation
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"Exportar {kind} a PDF",
+            str(Path(folder) / default_file_name(self.away, self.home, innings)),
+            "PDF (*.pdf)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        try:
+            if source is not None:
+                shutil.copyfile(source, path)
+            else:
+                export_pdf(path, self.away, self.home, innings)
+        except OSError as exc:
+            QMessageBox.warning(self, "Exportar PDF", f"No se pudo guardar el PDF:\n{exc}")
+            return
+        self._pdf_dir = str(Path(path).parent)
+        self.statusBar().showMessage(f"PDF guardado en {path}", 8000)
+        if open_after:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        elif self.pdf_preview is not None:
+            self.pdf_preview.mark_saved(path)
+
+    # ------------------------------------------------------------ marcador OBS
+    def open_default_scoreboard(self) -> None:
+        """Al iniciar: abre el marcador OBS en modo Default, sin quitarle el
+        foco a la ventana principal."""
+        self.header.obs_buttons[DEFAULT_SCOREBOARD_MODE].setChecked(True)
+        self.show_scoreboard(DEFAULT_SCOREBOARD_MODE)
+        self.raise_()
+        self.activateWindow()
+
+    def show_scorecard(self) -> None:
+        """El scorecard va en la ventana principal: la trae al frente."""
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def show_scoreboard(self, mode: str = "linescore") -> None:
+        """Abre (o trae al frente) la ventana compacta del marcador en ``mode``
+        ("linescore", "score" o "slim")."""
+        if self.scoreboard is None:
+            # Ventana independiente (sin dueño): no queda siempre encima de la
+            # principal; se cierra con ella (closeEvent).
+            self.scoreboard = ScoreboardWindow()
+            self.scoreboard.bind(self)
+        self.scoreboard.set_mode(mode)
+        self.scoreboard.show()
+        self.scoreboard.raise_()
+        self.scoreboard.activateWindow()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.pdf_preview is not None:
+            self.pdf_preview.close()
+        if self.scoreboard is not None:
+            self.scoreboard.close()
+        self.save()
+        super().closeEvent(event)
+
+    def _update_tab_titles(self, away: str, home: str) -> None:
+        self.scorecard.set_team_names(away, home)
+
+    # ---------------------------------------------------------- vista compacta
+    def _set_compact(self, compact: bool) -> None:
+        """Vista compacta: datos arriba (botones debajo del marcador); abajo la
+        tabla angosta con la captura justo a su derecha, dentro de la pestaña.
+        La ventana se ajusta a su contenido y no se puede maximizar.
+        Vista completa: scorecard a la izquierda y captura a la derecha."""
+        self.header.set_compact(compact)
+        panels = (self.away_panel, self.home_panel)
+        for panel in panels:  # outs: en el conteo de los datos del juego
+            panel.editor.outs_display.set_hidden(compact)
+        if compact:
+            for panel in panels:
+                panel.dock_editor()
+        else:
+            for i, panel in enumerate(panels):
+                self.editor_stack.insertWidget(i, panel.editor)
+            self.editor_stack.setCurrentIndex(self.tabs.currentIndex())
+        self.editor_stack.setVisible(not compact)
+        changed = compact != self.compact
+        self.compact = compact
+        if changed and self.isVisible():
+            if compact:
+                self._full_size = self.size()
+            self._set_maximizable(not compact)
+            QTimer.singleShot(0, self._pack if compact else self._restore_full_size)
+
+    def _set_maximizable(self, enabled: bool) -> None:
+        if not enabled and self.isMaximized():
+            self.showNormal()
+        if bool(self.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint) != enabled:
+            self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, enabled)
+            self.show()  # cambiar las banderas oculta la ventana
+
+    def _pack(self) -> None:
+        """Vista compacta: la ventana toma el ancho justo de su contenido."""
+        if self.compact:
+            self.centralWidget().layout().activate()
+            self.resize(self.minimumSizeHint().width(), self.height())
+
+    def _restore_full_size(self) -> None:
+        if not self.compact and getattr(self, "_full_size", None) is not None:
+            self.resize(self._full_size)
+
+    def _refresh_header(self, *_) -> None:
+        """R/H/E de cada equipo, entrada, bases y cuenta en el recuadro de datos."""
+        totals = {}
+        for key, team, table in (("away", self.away, self.away_table),
+                                 ("home", self.home, self.home_table)):
+            line = table.line()
+            totals[key] = (line.runs, line.hits, team.errors)
+        sit = game_situation(self.away, self.away_table.states, self.home, self.home_table.states)
+        if sit is None:
+            self.header.show_game(totals, "Final", frozenset(), 0, 0, 0)
+            return
+        arrow = "▲" if sit.batting == "away" else "▼"
+        editor = (self.away_panel if sit.batting == "away" else self.home_panel).editor
+        self.header.show_game(totals, f"{arrow} {sit.inning}ª", sit.bases,
+                              editor.balls_count.value(), editor.strikes_count.value(), sit.outs)
+
+    def _game_outs(self) -> int:
+        sit = game_situation(self.away, self.away_table.states, self.home, self.home_table.states)
+        return sit.outs if sit else 0
+
+    def _refresh_editors(self) -> None:
+        """El título del panel de captura incluye el nombre del equipo."""
+        self.away_panel._refresh_editor()
+        self.home_panel._refresh_editor()
+
+
+KNOWN_RESULTS = set(HITS) | set(ON_BASE) | set(OUTS) | set(OTHER)
+
+
+def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
+    """Equipo del partido del servidor con su lineup (titulares por turno al
+    bat y sus sustitutos) y las jugadas ya capturadas; los turnos sin dato
+    quedan vacíos."""
+    team = TeamGame(name=side.team.name, team_id=side.team.id, errors=errors or 0)
+    for line in side.batting:
+        order = line.batting_order
+        if order is None or not 1 <= order <= len(team.lineup):
+            continue
+        batter = Batter(name=line.name, position=line.position, player_id=line.player_id,
+                        entered_inning=line.entered_inning if line.sub_order else None)
+        for info in line.plays:
+            # El scorecard guarda un turno por entrada (el primero si bateó dos veces).
+            if info.result not in KNOWN_RESULTS or info.inning in batter.plays:
+                continue
+            picked_off = info.out_on_base and info.out_type == "PK"
+            batter.plays[info.inning] = PlateAppearance(
+                result=info.result, notation=info.notation, rbi=info.rbi,
+                reached=4 if info.scored else min(info.bases, 4),
+                out_on_base=info.out_on_base, picked_off=picked_off,
+                pickoff_notation=info.out_notation if picked_off else "",
+                tag_out_notation=(info.out_notation if info.out_on_base and info.out_type == "PC"
+                                  else ""),
+                stolen_bases=set(info.stolen_bases), dp_notation=info.dp_notation)
+        slot = team.lineup[order - 1]
+        if line.sub_order == 0 and not slot[0].name and slot[0].player_id is None:
+            slot[0] = batter
+        else:
+            slot.append(batter)
+    return team

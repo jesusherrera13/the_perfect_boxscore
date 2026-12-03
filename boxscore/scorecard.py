@@ -1,0 +1,378 @@
+"""Lógica del scorecard: orden al bat por entrada, outs, cierre de entrada y estadísticas.
+
+Reglas:
+- La entrada 1 la abre el turno 1. Cada entrada siguiente la abre el turno que
+  sigue al bateador que hizo el 3er out.
+- Dentro de la entrada se batea en orden; al llegar a 3 outs la entrada se
+  cierra: las casillas de los turnos que no batearon se deshabilitan y la del
+  siguiente bateador se marca con "→ Nª" (abre la entrada siguiente).
+- Outs: los de la jugada del bateador (1; en un DP, +1 si se indica el corredor
+  que fue el otro out) + 1 por cada "out en base".
+- LOB: corredores que siguen en base al cerrarse la entrada.
+- Corredor emergente: la jugada del bateador guarda quién corrió por él y en
+  qué base entró. El bateador conserva PA/AB/H/RBI y los robos hasta esa base;
+  el corredor se lleva lo que pasó después (R, SB, PK, LOB) sin turno al bat.
+  La carrera de la entrada es la misma (una sola jugada).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from boxscore.models import (
+    INNINGS,
+    LINEUP_SIZE,
+    NOT_AT_BAT,
+    STRIKEOUTS,
+    WALKS,
+    Batter,
+    BatterLine,
+    PlateAppearance,
+    TeamGame,
+)
+
+
+@dataclass
+class InningState:
+    inning: int
+    leadoff: int | None              # turno que abre la entrada (None = aún no se sabe)
+    batted: list[int] = field(default_factory=list)  # turnos que batearon, en orden
+    outs: int = 0
+    complete: bool = False           # ya hubo 3 outs
+    third_out_slot: int | None = None
+    next_to_bat: int | None = None   # siguiente turno pendiente de capturar
+    runs: int = 0
+    hits: int = 0
+    lob: int = 0
+    started: bool = False            # hay al menos una jugada capturada
+    # Corredores puestos out en un doble play: turno -> número de out (1-3).
+    dp_outs: dict[int, int] = field(default_factory=dict)
+
+    @property
+    def next_leadoff(self) -> int | None:
+        if self.third_out_slot is None:
+            return None
+        return (self.third_out_slot + 1) % LINEUP_SIZE
+
+    def outs_before(self, slot: int) -> int:
+        """Outs que había cuando llegó al bat ese turno."""
+        return self._outs_before.get(slot, self.outs)
+
+    _outs_before: dict[int, int] = field(default_factory=dict, repr=False)
+
+
+def _slot_play(team: TeamGame, slot: int, inning: int) -> PlateAppearance | None:
+    play = team.active_batter(slot, inning).plays.get(inning)
+    return play if play is not None and play.is_set else None
+
+
+def compute_innings(team: TeamGame) -> list[InningState]:
+    """Estado de cada entrada (índice 0 = 1ra entrada)."""
+    states: list[InningState] = []
+    leadoff: int | None = 0
+    for inning in range(1, INNINGS + 1):
+        state = InningState(inning=inning, leadoff=leadoff)
+        plays = [
+            b.plays[inning] for b in team.batters()
+            if inning in b.plays and b.plays[inning].is_set
+        ]
+        state.started = bool(plays)
+        for p in plays:
+            p.dp_out = False  # se vuelve a marcar abajo, siguiendo el orden al bat
+
+        if leadoff is not None:
+            for k in range(LINEUP_SIZE):
+                slot = (leadoff + k) % LINEUP_SIZE
+                state._outs_before[slot] = state.outs
+                play = _slot_play(team, slot, inning)
+                if play is None:
+                    state.next_to_bat = slot
+                    break
+                if play.result == "DP" and play.dp_runner in state.batted:
+                    runner = _slot_play(team, play.dp_runner, inning)
+                    if runner is not None and runner.on_base:
+                        runner.dp_out = True
+                        state.outs += 1  # el out del corredor (antes que el del bateador)
+                        state.dp_outs[play.dp_runner] = min(state.outs, 3)
+                state.batted.append(slot)
+                state.outs += play.outs
+                if state.outs >= 3:
+                    state.outs = 3
+                    state.complete = True
+                    state.third_out_slot = slot
+                    break
+            if state.complete:
+                state.lob = sum(
+                    p.on_base for p in
+                    (_slot_play(team, s, inning) for s in state.batted) if p
+                )
+        state.runs = sum(p.scored for p in plays)
+        state.hits = sum(p.is_hit for p in plays)
+        states.append(state)
+        leadoff = state.next_leadoff
+    return states
+
+
+# ------------------------------------------------------------------ casillas
+CELL_EMPTY = "empty"          # se puede capturar
+CELL_PLAYED = "played"        # tiene jugada
+CELL_INACTIVE = "inactive"    # el jugador no estaba en el juego esa entrada
+CELL_SKIPPED = "skipped"      # la entrada se cerró antes de su turno
+CELL_NEXT_INNING = "next"     # se cerró la entrada: él abre la siguiente (→ Nª)
+CELL_PINCH_RUN = "pinch_run"  # entró de corredor emergente (sin turno al bat)
+
+
+def pinch_run_play(team: TeamGame, batter: Batter, slot: int,
+                   inning: int) -> PlateAppearance | None:
+    """Jugada del bateador por el que ``batter`` corrió de emergente en esa entrada."""
+    play = team.active_batter(slot, inning).plays.get(inning)
+    if play is not None and play.is_set and team.pinch_runner_of(slot, play) is batter:
+        return play
+    return None
+
+
+def cell_state(team: TeamGame, states: list[InningState], batter: Batter, slot: int,
+               inning: int) -> str:
+    if team.active_batter(slot, inning) is not batter:
+        if pinch_run_play(team, batter, slot, inning) is not None:
+            return CELL_PINCH_RUN
+        return CELL_INACTIVE
+    play = batter.plays.get(inning)
+    if play is not None and play.is_set:
+        return CELL_PLAYED
+    state = states[inning - 1]
+    if state.complete and slot not in state.batted:
+        if slot == state.next_leadoff and inning < INNINGS:
+            return CELL_NEXT_INNING
+        return CELL_SKIPPED
+    return CELL_EMPTY
+
+
+# --------------------------------------------------------------- navegación
+def next_cell(states: list[InningState], slot: int, inning: int) -> tuple[int, int] | None:
+    """Casilla del siguiente bateador (botón Siguiente)."""
+    state = states[inning - 1]
+    if state.complete and (slot == state.third_out_slot or slot not in state.batted):
+        if inning < INNINGS and state.next_leadoff is not None:
+            return state.next_leadoff, inning + 1
+        return None
+    return (slot + 1) % LINEUP_SIZE, inning
+
+
+def pending_cell(states: list[InningState]) -> tuple[int, int] | None:
+    """(turno, entrada) del siguiente bateador por capturar, donde va el juego.
+
+    None si el juego terminó (9 entradas cerradas) o no se puede determinar.
+    """
+    for state in states:
+        if state.complete:
+            continue
+        if state.leadoff is None or state.next_to_bat is None:
+            return None
+        return state.next_to_bat, state.inning
+    return None
+
+
+def previous_cell(states: list[InningState], slot: int, inning: int) -> tuple[int, int] | None:
+    """Casilla del bateador anterior (botón Anterior)."""
+    state = states[inning - 1]
+    if slot == state.leadoff:
+        if inning > 1:
+            prev = states[inning - 2]
+            if prev.third_out_slot is not None:
+                return prev.third_out_slot, inning - 1
+        return None
+    return (slot - 1) % LINEUP_SIZE, inning
+
+
+# --------------------------------------------------------- situación de juego
+@dataclass
+class Situation:
+    """Dónde va el juego: quién batea, entrada, outs y bases ocupadas."""
+
+    batting: str             # "away" (alta) o "home" (baja)
+    inning: int
+    outs: int
+    bases: frozenset[int]    # bases ocupadas (1, 2, 3)
+
+
+def _open_inning(states: list[InningState]) -> int:
+    """Primera entrada sin cerrar (INNINGS + 1 si ya cerró las 9)."""
+    for state in states:
+        if not state.complete:
+            return state.inning
+    return INNINGS + 1
+
+
+def batting_turn(away_states: list[InningState],
+                 home_states: list[InningState]) -> tuple[str, int] | None:
+    """(equipo, entrada) de la media entrada en juego; None = juego terminado.
+
+    Batea el visitante (alta) mientras no haya cerrado más entradas que el
+    local; si no, batea el local (baja).
+    """
+    a, h = _open_inning(away_states), _open_inning(home_states)
+    if a <= h and a <= INNINGS:
+        return "away", a
+    if h <= INNINGS:
+        return "home", h
+    return None
+
+
+def game_situation(away: TeamGame, away_states: list[InningState],
+                   home: TeamGame, home_states: list[InningState]) -> Situation | None:
+    """Situación actual del juego (None = terminó: las 9 entradas cerradas).
+
+    Batea el visitante (alta) mientras no haya cerrado más entradas que el
+    local; si no, batea el local (baja).
+    """
+    turn = batting_turn(away_states, home_states)
+    if turn is None:
+        return None
+    key, inning = turn
+    team, states = (away, away_states) if key == "away" else (home, home_states)
+    state = states[inning - 1]
+    bases: frozenset[int] = frozenset()
+    if state.next_to_bat is not None:
+        bases = frozenset(runners_on_base(team, states, state.next_to_bat, inning))
+    return Situation(key, inning, state.outs, bases)
+
+
+# ------------------------------------------------------------ base por bolas
+def runners_on_base(team: TeamGame, states: list[InningState], slot: int,
+                    inning: int) -> dict[int, PlateAppearance]:
+    """Corredores en base (base -> jugada) cuando le toca batear a ``slot``."""
+    leadoff = states[inning - 1].leadoff
+    runners: dict[int, PlateAppearance] = {}
+    if leadoff is None:
+        return runners
+    for k in range(LINEUP_SIZE):
+        s = (leadoff + k) % LINEUP_SIZE
+        if s == slot:
+            break
+        play = _slot_play(team, s, inning)
+        if play is not None and play.on_base:
+            runners[play.reached] = play
+    return runners
+
+
+def dp_candidates(team: TeamGame, states: list[InningState], slot: int,
+                  inning: int) -> dict[int, int]:
+    """Corredores que pudieron ser el otro out del doble play de ``slot``:
+    turno -> base en que estaba (los que seguían en base al llegar al bat)."""
+    leadoff = states[inning - 1].leadoff
+    own = _slot_play(team, slot, inning)
+    mine = own.dp_runner if own is not None and own.result == "DP" else None
+    found: dict[int, int] = {}
+    if leadoff is None:
+        return found
+    for k in range(LINEUP_SIZE):
+        s = (leadoff + k) % LINEUP_SIZE
+        if s == slot:
+            break
+        play = _slot_play(team, s, inning)
+        if play is None:
+            continue
+        # Si este mismo DP ya lo marcó out, sigue siendo candidato.
+        if play.on_base or (s == mine and play.dp_out):
+            found[s] = play.reached
+    return found
+
+
+def last_played_cell(states: list[InningState]) -> tuple[int, int] | None:
+    """(turno, entrada) de la última jugada capturada en el orden del juego."""
+    for state in reversed(states):
+        if state.batted:
+            return state.batted[-1], state.inning
+    return None
+
+
+def dp_batter_for(team: TeamGame, states: list[InningState], runner_slot: int,
+                  inning: int) -> int | None:
+    """Turno del bateador que bateó el DP en el que ``runner_slot`` pudo ser
+    el otro out (el primero de la entrada que no tenga ya a otro corredor)."""
+    state = states[inning - 1]
+    if state.leadoff is None or runner_slot not in state.batted:
+        return None
+    for s in state.batted[state.batted.index(runner_slot) + 1:]:
+        play = _slot_play(team, s, inning)
+        if (play is not None and play.result == "DP"
+                and play.dp_runner in (None, runner_slot)
+                and runner_slot in dp_candidates(team, states, s, inning)):
+            return s
+    return None
+
+
+def apply_walk(team: TeamGame, states: list[InningState], slot: int, inning: int) -> None:
+    """Base por bolas al bateador del turno: llega a 1ra y avanzan los corredores
+    forzados (1ra→2da; si también hay en 2da, 2da→3ra; con casa llena, el de
+    3ra anota y el bateador se lleva 1 RBI)."""
+    runners = runners_on_base(team, states, slot, inning)
+    play = team.active_batter(slot, inning).play(inning)
+    play.set_result("BB")
+    forced = []
+    for base in (1, 2, 3):
+        if base not in runners:
+            break
+        forced.append(base)
+    for base in reversed(forced):  # se mueve primero el corredor más adelantado
+        runners[base].reached = base + 1
+    if 3 in forced:
+        play.rbi = max(play.rbi, 1)
+
+
+# ------------------------------------------------------------- estadísticas
+def batter_line(batter: Batter, states: list[InningState],
+                team: TeamGame | None = None) -> BatterLine:
+    """Estadísticas del jugador. Con ``team`` se reparte el corrido con el
+    corredor emergente (sin ``team``, todo es del bateador)."""
+    line = BatterLine(name=batter.name)
+    slot = None
+    if team is not None:
+        slot = next((i for i, s in enumerate(team.lineup) if any(b is batter for b in s)), None)
+    for inning, play in batter.plays.items():
+        if not play.is_set:
+            continue
+        runner = team.pinch_runner_of(slot, play) if slot is not None else None
+        if runner is not None:
+            # Corrió un emergente: el bateador solo conserva su turno, sus
+            # impulsadas y los robos de antes del cambio.
+            line.pa += 1
+            line.ab += play.result not in NOT_AT_BAT
+            line.h += play.is_hit
+            line.rbi += play.rbi
+            line.bb += play.result in WALKS
+            line.k += play.result in STRIKEOUTS
+            line.doubles += play.result == "2B"
+            line.triples += play.result == "3B"
+            line.sb += len(play.batter_steals())
+            continue
+        line.pa += 1
+        line.ab += play.result not in NOT_AT_BAT
+        line.h += play.is_hit
+        line.r += play.scored
+        line.rbi += play.rbi
+        line.bb += play.result in WALKS
+        line.k += play.result in STRIKEOUTS
+        line.doubles += play.result == "2B"
+        line.triples += play.result == "3B"
+        line.hr += play.result == "HR"
+        line.sb += len(play.stolen_bases)
+        line.pk += bool(play.pickoff_label())
+        line.dp += play.result == "DP"
+        if play.on_base and states[inning - 1].complete:
+            line.lob += 1
+    if team is not None:
+        # Entró de corredor emergente: sin PA/AB; lo que pasó desde su base.
+        for runner_slot, inning, play in team.pinch_run_plays(batter):
+            if team.pinch_runner_of(runner_slot, play) is not batter:
+                continue
+            line.r += play.scored
+            line.sb += len(play.runner_steals())
+            line.pk += bool(play.pickoff_label())
+            if play.on_base and states[inning - 1].complete:
+                line.lob += 1
+    return line
+
+
+def is_stranded(play: PlateAppearance, state: InningState) -> bool:
+    return play.on_base and state.complete

@@ -1,0 +1,318 @@
+"""Modelo de datos del box score / scorecard."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+INNINGS = 9
+LINEUP_SIZE = 9
+POSITIONS = ["C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH"]
+
+# --------------------------------------------------------------- jugadas
+HITS = ["1B", "IH", "2B", "3B", "HR"]
+ON_BASE = ["BB", "IBB", "HBP", "K+", "ꓘ+"]  # K+ / ꓘ+: ponche y se embasa (WP/PB)
+OUTS = ["K", "ꓘ", "GO", "FO", "LO", "DP"]
+OTHER = ["FC", "ROE", "SF", "SH"]
+
+# Outs que genera la jugada del bateador. En un DP es solo el del bateador
+# ("3U DP" = 1 out); el del corredor lo suma compute_innings cuando se indica
+# quién fue (``dp_runner``).
+OUTS_BY_RESULT = {"K": 1, "ꓘ": 1, "GO": 1, "FO": 1, "LO": 1, "SF": 1, "SH": 1, "DP": 1}
+# Base a la que llega el bateador por defecto (0 = out, 4 = anotó).
+DEFAULT_BASE = {
+    "1B": 1, "IH": 1, "2B": 2, "3B": 3, "HR": 4,
+    "BB": 1, "IBB": 1, "HBP": 1, "K+": 1, "ꓘ+": 1,
+    "FC": 1, "ROE": 1,
+}
+NOT_AT_BAT = {"BB", "IBB", "HBP", "SF", "SH"}
+STRIKEOUTS = {"K", "ꓘ", "K+", "ꓘ+"}
+WALKS = {"BB", "IBB"}
+BASE_NAMES = {1: "1ra", 2: "2da", 3: "3ra", 4: "Home"}
+# Bases robadas: base que se robó -> etiqueta (SB 2 = robo de 2da, SB H = de home)
+STEAL_NAMES = {2: "SB 2", 3: "SB 3", 4: "SB H"}
+DEFAULT_TEAM_COLORS = {"away": "#3b82f6", "home": "#ef4444"}  # visitante azul, local rojo
+CIRCLED = {1: "①", 2: "②", 3: "③"}  # número de out encerrado en círculo
+
+
+@dataclass
+class PlateAppearance:
+    """Turno al bat de un bateador en una entrada."""
+
+    result: str = ""        # "1B", "K", "GO", ... ("" = sin capturar)
+    notation: str = ""      # anotación de fildeo: "9", "6-3", "78"
+    reached: int = 0        # base a la que llegó: 0 out, 1-3 base, 4 anotó
+    out_on_base: bool = False  # se embasó pero lo pusieron out después
+    picked_off: bool = False   # ese out en base fue por revire (pickoff, PK)
+    pickoff_notation: str = ""  # secuencia del revire: "1-3", "2-6", "1-6-4"
+    # Out en base en pisa y corre: tiro del jardinero al cuadro ("7-2", "9-3").
+    tag_out_notation: str = ""
+    # Doble play: en la jugada del bateador, turno (0-8) del corredor que fue el
+    # otro out (None = sin indicar: el DP cuenta solo el out del bateador). En
+    # la del corredor, ``dp_out`` lo calcula compute_innings (no se guarda): fue
+    # out en ese DP; ese out lo suma compute_innings al procesar el DP.
+    dp_runner: int | None = None
+    dp_out: bool = False
+    # Out del corredor en el DP, capturado en su propio turno ("6-4"); la parte
+    # del bateador va en su ``notation`` ("4-3"). Cada uno se lleva 1 out.
+    dp_notation: str = ""
+    rbi: int = 0
+    stolen_bases: set[int] = field(default_factory=set)  # bases robadas en el turno (2, 3, 4)
+    # Corredor emergente: índice (1, 2...) del sustituto del mismo turno que
+    # entró a correr por el bateador, y base en la que entró (1-3). El
+    # recorrido sigue en esta jugada: hasta ``pinch_base`` es del bateador
+    # (robos incluidos); de ahí en adelante, del corredor (R, SB, PK, LOB).
+    pinch_runner: int | None = None
+    pinch_base: int = 0
+
+    @property
+    def is_set(self) -> bool:
+        return bool(self.result)
+
+    @property
+    def batter_out(self) -> bool:
+        return self.result in OUTS_BY_RESULT
+
+    @property
+    def outs(self) -> int:
+        return OUTS_BY_RESULT.get(self.result, 0) + (1 if self.out_on_base else 0)
+
+    @property
+    def has_pinch_runner(self) -> bool:
+        return self.pinch_runner is not None and self.pinch_base > 0
+
+    @property
+    def max_pinch_base(self) -> int:
+        """Base más adelantada en la que puede entrar un corredor emergente
+        (0 = no aplica: el bateador fue out, no se embasó o fue jonrón)."""
+        if not self.is_set or self.batter_out or self.result == "HR":
+            return 0
+        return min(self.reached, 3)
+
+    def set_pinch_runner(self, index: int | None, base: int = 0) -> None:
+        """Asigna (o quita, con None) el corredor emergente; la base por omisión
+        es la más adelantada a la que llegó el bateador."""
+        if index is None or not self.max_pinch_base:
+            self.pinch_runner, self.pinch_base = None, 0
+            return
+        self.pinch_runner = index
+        self.pinch_base = min(base or self.max_pinch_base, self.max_pinch_base)
+
+    def fix_pinch_runner(self) -> bool:
+        """Ajusta el corredor emergente a la jugada (la base no pasa de donde
+        llegó el bateador; sin embasarse no hay corredor). True si cambió."""
+        before = (self.pinch_runner, self.pinch_base)
+        if self.pinch_runner is not None:
+            self.set_pinch_runner(self.pinch_runner, self.pinch_base)
+        else:
+            self.pinch_base = 0
+        return (self.pinch_runner, self.pinch_base) != before
+
+    def runner_steals(self) -> set[int]:
+        """Robos del corredor emergente (después de entrar)."""
+        if not self.has_pinch_runner:
+            return set()
+        return {b for b in self.stolen_bases if b > self.pinch_base}
+
+    def batter_steals(self) -> set[int]:
+        """Robos del bateador (antes del cambio, si hubo corredor emergente)."""
+        return self.stolen_bases - self.runner_steals()
+
+    @property
+    def is_hit(self) -> bool:
+        return self.result in HITS
+
+    @property
+    def scored(self) -> bool:
+        return self.reached == 4 and not self.out_on_base and not self.dp_out
+
+    @property
+    def on_base(self) -> bool:
+        """Sigue en base (1ra-3ra) sin anotar ni ser out."""
+        return (1 <= self.reached <= 3 and not self.out_on_base and not self.dp_out
+                and not self.batter_out)
+
+    def set_result(self, result: str) -> None:
+        """Cambia la jugada y ajusta la base alcanzada por defecto."""
+        self.result = result
+        self.reached = DEFAULT_BASE.get(result, 0)
+        self.out_on_base = False
+        self.picked_off = False
+        self.pickoff_notation = ""
+        self.tag_out_notation = ""
+        self.dp_runner = None
+        self.fix_pinch_runner()  # out o jonrón: sin corredor; base <= la alcanzada
+        if result in OUTS_BY_RESULT:
+            self.stolen_bases.clear()  # el bateador fue out: no corrió las bases
+        if result == "HR":
+            self.rbi = max(self.rbi, 1)
+
+    def pickoff_label(self) -> str:
+        """'PK 1-3' (o 'PK' sin secuencia); vacío si no fue out por revire."""
+        if not (self.out_on_base and self.picked_off):
+            return ""
+        return f"PK {self.pickoff_notation}" if self.pickoff_notation else "PK"
+
+    def tag_out_label(self) -> str:
+        """'PC 7-2' si fue out en base en pisa y corre; vacío si no."""
+        if not (self.out_on_base and self.tag_out_notation and not self.picked_off):
+            return ""
+        return f"PC {self.tag_out_notation}"
+
+    def dp_label(self, out_number: int | None) -> str:
+        """'6-4 DP②' en la casilla del corredor puesto out en un doble play."""
+        if not self.dp_out:
+            return ""
+        dp = "DP" + (CIRCLED.get(out_number, "") if out_number else "")
+        return f"{self.dp_notation} {dp}" if self.dp_notation else dp
+
+    def label(self) -> str:
+        """Texto corto para la casilla: '1B-9', '6-3', 'F8', '4-6-3 DP', 'K'."""
+        r, n = self.result, self.notation
+        if not r:
+            return ""
+        if r in ("GO",):
+            return n or "GO"
+        if r in ("FO", "LO", "SF"):
+            prefix = {"FO": "F", "LO": "L", "SF": "SF"}[r]
+            return f"{prefix}{n}" if n else r
+        if r == "DP":
+            return f"{n} DP" if n else "DP"
+        return f"{r}-{n}" if n else r
+
+
+@dataclass(eq=False)  # se compara por identidad: dos jugadores vacíos no son "el mismo"
+class Batter:
+    """Jugador en el lineup (titular o sustituto) con sus jugadas por entrada."""
+
+    name: str = ""
+    position: str = ""
+    # Entrada en la que entró al juego (solo sustitutos; None = sin capturar)
+    entered_inning: int | None = None
+    plays: dict[int, PlateAppearance] = field(default_factory=dict)
+    photo: str = ""  # ruta de la foto (ventana Game Stats); "" = sin foto
+    player_id: int | None = None  # jugador en eljuegoperfecto.com (None = capturado a mano)
+
+    def play(self, inning: int) -> PlateAppearance:
+        """Jugada de la entrada (la crea vacía si no existe)."""
+        return self.plays.setdefault(inning, PlateAppearance())
+
+
+@dataclass
+class BatterLine:
+    """Estadísticas de un bateador (o totales), calculadas del scorecard."""
+
+    name: str = ""
+    pa: int = 0
+    ab: int = 0
+    r: int = 0
+    h: int = 0
+    rbi: int = 0
+    bb: int = 0
+    k: int = 0
+    lob: int = 0
+    doubles: int = 0
+    triples: int = 0
+    hr: int = 0
+    sb: int = 0
+    pk: int = 0  # outs por revire (pickoff)
+    dp: int = 0  # bateó para doble play (GIDP)
+
+    @property
+    def avg(self) -> float:
+        return self.h / self.ab if self.ab else 0.0
+
+
+COUNTING_STATS = ["pa", "ab", "r", "h", "rbi", "bb", "k", "lob", "doubles", "triples", "hr", "sb", "pk", "dp"]
+
+
+def team_totals(lines: list[BatterLine]) -> BatterLine:
+    total = BatterLine(name="Totales")
+    for stat in COUNTING_STATS:
+        setattr(total, stat, sum(getattr(b, stat) for b in lines))
+    return total
+
+
+def format_rate(value: float) -> str:
+    """Formato beisbolero: .288, 1.036."""
+    text = f"{value:.3f}"
+    return text[1:] if text.startswith("0") else text
+
+
+@dataclass
+class TeamGame:
+    name: str
+    errors: int = 0
+    color: str = ""  # color del equipo en el marcador OBS ("" = el de omisión)
+    team_id: int | None = None  # equipo en eljuegoperfecto.com (para su roster)
+    # Orden al bat: cada turno es [titular, sustituto1, sustituto2, ...]
+    lineup: list[list[Batter]] = field(
+        default_factory=lambda: [[Batter()] for _ in range(LINEUP_SIZE)]
+    )
+
+    def batters(self) -> list[Batter]:
+        """Todos los bateadores (titulares y sustitutos) en orden."""
+        return [b for slot in self.lineup for b in slot]
+
+    def active_batter(self, slot: int, inning: int) -> Batter:
+        """Quién ocupa el turno en esa entrada: el último sustituto que ya entró.
+
+        Un corredor emergente entra en la entrada del cambio, pero esa entrada
+        el turno sigue siendo del bateador por el que corrió (es quien tiene la
+        jugada); batea desde la siguiente vez que le toque al turno."""
+        active = self.lineup[slot][0]
+        for index, sub in enumerate(self.lineup[slot][1:], start=1):
+            if sub.entered_inning is None or sub.entered_inning > inning:
+                continue
+            if sub.entered_inning == inning:
+                play = active.plays.get(inning)
+                if (play is not None and play.is_set and play.has_pinch_runner
+                        and play.pinch_runner == index):
+                    continue
+            active = sub
+        return active
+
+    def pinch_runner_of(self, slot: int, play: PlateAppearance) -> Batter | None:
+        """Corredor emergente de la jugada (None si no hay o ya no existe)."""
+        if not play.has_pinch_runner:
+            return None
+        subs = self.lineup[slot]
+        owner = next((i for i, b in enumerate(subs)
+                      if any(p is play for p in b.plays.values())), None)
+        # El corredor es un sustituto posterior al bateador (no él mismo ni uno anterior).
+        if owner is None or not owner < play.pinch_runner < len(subs):
+            return None
+        return subs[play.pinch_runner]
+
+    def pinch_run_plays(self, batter: Batter) -> list[tuple[int, int, PlateAppearance]]:
+        """Jugadas en las que ``batter`` entró como corredor emergente:
+        (turno, entrada, jugada del bateador por el que corrió)."""
+        found = []
+        for slot_idx, slot in enumerate(self.lineup):
+            for index, b in enumerate(slot):
+                if b is not batter:
+                    continue
+                for other in slot[:index]:
+                    for inning, play in sorted(other.plays.items()):
+                        if play.is_set and play.has_pinch_runner and play.pinch_runner == index:
+                            found.append((slot_idx, inning, play))
+        return found
+
+    def runner_name(self, slot: int, inning: int) -> str:
+        """Quién está en base por el turno en esa entrada (el corredor
+        emergente, si lo hubo)."""
+        batter = self.active_batter(slot, inning)
+        play = batter.plays.get(inning)
+        runner = self.pinch_runner_of(slot, play) if play is not None else None
+        who = runner or batter
+        return who.name or f"Bateador {slot + 1}"
+
+    def reindex_pinch_runners(self, slot: int, mapping: dict[int, int | None]) -> None:
+        """Tras mover o quitar sustitutos del turno: índice viejo -> nuevo
+        (None = ya no está) en las jugadas que los tienen de corredor emergente."""
+        for b in self.lineup[slot]:
+            for play in b.plays.values():
+                if play.pinch_runner in mapping:
+                    new = mapping[play.pinch_runner]
+                    if new is None:
+                        play.set_pinch_runner(None)
+                    else:
+                        play.pinch_runner = new

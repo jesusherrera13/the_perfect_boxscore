@@ -1,0 +1,20 @@
+The Perfect Boxscore para Windows (x64)
+=======================================
+
+Ejecutar
+--------
+Descomprime ThePerfectBoxscore-windows-x64.zip y abre ThePerfectBoxscore.exe.
+No necesita instalar Python ni nada más.
+
+Windows 10 u 11 de 64 bits.
+
+Si Windows SmartScreen muestra "Windows protegió su PC" (el ejecutable no está
+firmado), haz clic en "Más información" y luego en "Ejecutar de todas formas".
+
+Dónde se guarda el partido
+--------------------------
+Normal:   %APPDATA%\PerfectBoxscore\partido.json
+Portable: crea un archivo vacío llamado "portable" (sin extensión) junto a
+          ThePerfectBoxscore.exe y el partido se guardará en esa misma carpeta.
+Los rosters descargados de eljuegoperfecto.com (Archivo > Login…) se guardan
+junto al partido en rosters.json, y se pueden usar sin internet.

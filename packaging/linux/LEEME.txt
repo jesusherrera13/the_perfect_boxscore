@@ -1,0 +1,31 @@
+The Perfect Boxscore para Linux (x86_64)
+=========================================
+
+Ejecutar
+--------
+    tar -xzf ThePerfectBoxscore-linux-x86_64.tar.gz
+    ./ThePerfectBoxscore
+
+Si el archivo no tiene permiso de ejecución:
+
+    chmod +x ThePerfectBoxscore
+
+Compatibilidad: Ubuntu 22.04 o más nuevo, Debian 12+, Fedora 36+, Linux Mint 21+
+y otras distribuciones con glibc 2.35 o más reciente.
+
+Las bibliotecas de Qt (incluidas las de X11/xcb) ya van dentro del ejecutable.
+Solo usa las de gráficos y fuentes del sistema, que cualquier escritorio Linux
+trae. Si aparece "libGL.so.1: cannot open shared object file" (o libfontconfig;
+sistemas mínimos o sin escritorio), instálalas:
+
+    sudo apt install libgl1 libegl1 libfontconfig1     # Ubuntu / Debian
+    sudo dnf install mesa-libGL mesa-libEGL fontconfig # Fedora
+    sudo pacman -S mesa fontconfig                     # Arch
+
+Dónde se guarda el partido
+--------------------------
+Normal:   ~/.local/share/PerfectBoxscore/partido.json
+Portable: crea un archivo vacío llamado "portable" junto al ejecutable y el
+          partido se guardará en esa misma carpeta:
+
+    touch portable

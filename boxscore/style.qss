@@ -1,0 +1,187 @@
+QWidget {
+    background: #0f1419;
+    color: #e6e8eb;
+    font-family: "Segoe UI";
+    font-size: 9pt;
+}
+#lineScore {
+    background: #1a2027;
+    border-radius: 8px;
+    padding: 0;
+}
+#lineScore QLabel, #lineScore QStackedWidget { background: transparent; }
+#colHeader { color: #9aa3ad; }
+#rheValue { font-weight: bold; }
+#colHeader[current="true"] { color: #f5c46b; font-weight: bold; }
+#lineScore QLabel[batting="true"] { color: #f5c46b; font-weight: bold; }
+#lsSituation { font-size: 11pt; font-weight: bold; }
+#lsCountStack, #lsCountStack QLabel { background: transparent; }
+#lsStackCaption { color: #9aa3ad; font-size: 9pt; font-weight: bold; }
+QPushButton#inningNavButton { padding: 2px 4px; min-width: 0; }
+#teamCaption { color: #9aa3ad; font-weight: bold; }  /* ancho justo de "Visita" / "Local" */
+/* Como el campo de los sustitutos del lineup (9pt, padding 0 4px). */
+QLineEdit#teamName { padding: 0 4px; }
+#obsCaption { color: #9aa3ad; font-weight: bold; }
+#toolSeparator { background: #3d4855; }
+#lineScore QRadioButton, #lineScore QCheckBox { background: transparent; color: #e6e8eb; spacing: 5px; }
+/* Mismo tamaño y trazo que los círculos de bolas / strikes (12 px, gris delgado). */
+#lineScore QRadioButton::indicator, #lineScore QCheckBox::indicator {
+    width: 10px; height: 10px; border: 1px solid #7d8794; background: transparent;
+}
+#lineScore QRadioButton::indicator { border-radius: 6px; }
+#lineScore QCheckBox::indicator { border-radius: 3px; }
+#lineScore QRadioButton::indicator:checked, #lineScore QCheckBox::indicator:checked {
+    background: #4f8cff; border-color: #4f8cff;
+}
+#lineScore QRadioButton:hover::indicator, #lineScore QCheckBox:hover::indicator { border-color: #9aa3ad; }
+/* Botones del recuadro de datos: estilo de "Limpiar jugada" (playButton). */
+#lineScore QPushButton { padding: 3px 6px; font-weight: bold; }
+#lineScore QPushButton#inningNavButton { padding: 2px 4px; }
+#lsCount { font-size: 11pt; color: #9aa3ad; }
+#warning { color: #f5b041; }
+
+QLineEdit, QSpinBox, QComboBox {
+    background: #262d36;
+    border: 1px solid #39424d;
+    border-radius: 4px;
+    padding: 2px 4px;
+}
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: #4f8cff; }
+QSpinBox QLineEdit, QTableWidget QSpinBox QLineEdit {
+    border: none;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+}
+/* Flechitas: al estilizar el borde del QSpinBox hay que definir los botones */
+QSpinBox { padding-right: 14px; }
+QSpinBox::up-button, QSpinBox::down-button {
+    subcontrol-origin: border;
+    width: 14px;
+    border: none;
+    background: #2f3843;
+}
+QSpinBox::up-button { subcontrol-position: top right; border-top-right-radius: 4px; }
+QSpinBox::down-button { subcontrol-position: bottom right; border-bottom-right-radius: 4px; }
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background: #4f8cff; }
+QSpinBox::up-arrow { image: url({ICONS}/arrow_up.svg); width: 8px; height: 5px; }
+QSpinBox::down-arrow { image: url({ICONS}/arrow_down.svg); width: 8px; height: 5px; }
+QSpinBox::up-arrow:off, QSpinBox::up-arrow:disabled { image: url({ICONS}/arrow_up_off.svg); }
+QSpinBox::down-arrow:off, QSpinBox::down-arrow:disabled { image: url({ICONS}/arrow_down_off.svg); }
+QSpinBox[invalid="true"] { border-color: #e74c3c; }
+
+QPushButton {
+    background: #2b3440;
+    border: 1px solid #3d4855;
+    border-radius: 4px;
+    padding: 5px 12px;
+}
+QPushButton:hover { background: #34404e; }
+QPushButton:checked { background: #4f8cff; border-color: #4f8cff; }
+
+#teamPanels { background: transparent; }
+QTabBar::tab {
+    background: transparent;
+    color: #9aa3ad;
+    padding: 8px 16px;
+    font-size: 10pt;
+    font-weight: bold;
+}
+QTabBar::tab:selected { color: #ffffff; border-bottom: 2px solid #4f8cff; }
+
+QTableWidget {
+    background: #1a2027;
+    alternate-background-color: #1f262e;
+    gridline-color: #2b333c;
+    border: none;
+}
+QTableWidget QLineEdit, QTableWidget QSpinBox, QTableWidget QComboBox { margin: 1px; }
+QTableWidget QLineEdit { padding: 0 4px; }
+/* Scorecard: letra más chica en casillas, nombres, combos y encabezados. */
+QTableWidget#lineupTable, #lineupTable QLineEdit, #lineupTable QComboBox { font-size: 8pt; }
+#lineupTable QHeaderView::section { font-size: 8pt; padding: 4px; }
+#lineupTable QComboBox { padding: 0 2px; }
+#lineupTable QLineEdit, #lineupTable QComboBox { min-height: 0; }
+QHeaderView::section {
+    background: #1a2027;
+    color: #9aa3ad;
+    border: none;
+    border-bottom: 1px solid #2b333c;
+    padding: 6px;
+    font-weight: bold;
+}
+QTableCornerButton::section { background: #1a2027; border: none; }
+
+#subArrow { color: #9aa3ad; background: transparent; }
+QTableWidget::item:selected { background: #24344d; color: #ffffff; }
+QHeaderView::section:checked { color: #4f8cff; }
+#selectionLabel { color: #c5ccd4; background: transparent; }
+QPushButton#lineupAction, QPushButton#removeSubButton { padding: 4px 10px; }
+QPushButton#lineupAction { padding: 3px 6px; font-size: 9pt; font-weight: bold; }  /* como "Limpiar" */
+QPushButton#removeSubButton { color: #ff8a80; }
+QPushButton#lineupAction:disabled, QPushButton#removeSubButton:disabled {
+    color: #4a5563;
+    background: #1f262e;
+    border-color: #2b333c;
+}
+
+QScrollBar:vertical { background: #1a2027; width: 10px; margin: 0; }
+QScrollBar::handle:vertical { background: #39424d; border-radius: 4px; min-height: 24px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
+QWidget#subCell { background: transparent; }
+/* Game Stats de cada registro del lineup */
+QPushButton#rowStatsButton { padding: 0; border-radius: 4px; }
+
+
+/* ---- Panel de captura de jugada ---- */
+#playEditor {
+    background: #18202a;
+    border: 1px solid #2c4a73;
+    border-radius: 8px;
+}
+#playEditor QLabel, #playBody, #notationPage { background: transparent; }
+#playTitle { font-size: 10pt; color: #e6e8eb; }
+#playerStatsWindow { background: #0f1419; }
+#playerPhoto { background: #e6e8eb; color: #5b6673; border: 6px solid #e6e8eb; border-radius: 4px; }
+#playerName { font-size: 20pt; font-weight: bold; color: #ffffff; }
+#playerInfo { font-size: 11pt; font-weight: bold; color: #c5ccd4; }
+QTableWidget#playerStats { font-size: 11pt; }
+#playOuts { color: #ff8a80; font-size: 10pt; background: transparent; }
+#rowCaption { color: #9aa3ad; font-weight: bold; min-width: 80px; }
+#groupCaption { color: #9aa3ad; font-size: 9pt; margin-left: 4px; }
+#hint { color: #6b7684; background: transparent; }
+QPushButton#playButton {
+    padding: 3px 6px;
+    min-width: 24px;
+    font-weight: bold;
+}
+QPushButton#playButton:checked { background: #4f8cff; border-color: #4f8cff; color: #ffffff; }
+QPushButton#playButton:disabled { color: #4a5563; background: #1f262e; border-color: #2b333c; }
+/* Panel de captura más compacto: letra de 8pt en etiquetas, botones y campos. */
+#playEditor QLabel#rowCaption { font-size: 8pt; min-width: 70px; }
+#playEditor QLabel#groupCaption { font-size: 8pt; margin-left: 0; }
+#playEditor QPushButton#playButton { font-size: 8pt; padding: 1px; min-width: 22px; }
+#playEditor QLineEdit { font-size: 8pt; }
+QPushButton#nextButton { background: #e6e8eb; color: #0f1419; font-weight: bold; padding: 2px 8px; }
+QPushButton#nextButton:hover { background: #ffffff; }
+QPushButton#nextButton:disabled { background: #1f262e; color: #4a5563; }
+#countCaption { color: #9aa3ad; font-size: 10pt; }
+#countStatus { color: #f5c46b; font-size: 10pt; font-weight: bold; }
+#countControl, #countCircles { background: transparent; }
+#countCircles { font-size: 10pt; }
+
+/* ---- Marcador compacto (OBS) ---- */
+#scoreboard { background: #0f1419; }
+#scoreboard QLabel { background: transparent; }
+#sbHeader { color: #9aa3ad; font-size: 10pt; }
+#sbHeader[current="true"] { color: #f5c46b; font-weight: bold; }
+#sbTeam { color: #ffffff; font-size: 13pt; font-weight: bold; padding-right: 8px; }
+#sbMarker { color: #f5c46b; font-size: 12pt; }
+#sbInning { color: #c5ccd4; font-size: 13pt; }
+#sbRuns { color: #ffffff; font-size: 14pt; font-weight: bold; }
+#sbTotal { color: #c5ccd4; font-size: 13pt; font-weight: bold; }
+#sbLine { background: #2b333c; }
+#sbSituation { color: #ffffff; font-size: 13pt; font-weight: bold; }
+#sbStackCaption { color: #9aa3ad; font-size: 9pt; font-weight: bold; }
+#sbSlimCaption { color: #9aa3ad; font-size: 8pt; font-weight: bold; }
