@@ -192,33 +192,50 @@ class Batter:
     # Entrada en la que entró al juego (solo sustitutos; None = sin capturar)
     entered_inning: int | None = None
     plays: dict[int, PlateAppearance] = field(default_factory=dict)
-    photo: str = ""  # ruta de la foto (ventana Game Stats); "" = sin foto
+    photo: str = ""  # ruta de la foto de perfil (Game Stats, vista Juego); "" = sin foto
     player_id: int | None = None  # jugador en eljuegoperfecto.com (None = capturado a mano)
     # Foto que ya está en eljuegoperfecto.com: "jugador|ruta|fecha|tamaño" ("" = nunca se envió).
     photo_sent: str = ""
+    card_photo: str = ""  # ruta de la foto de la tarjeta (Game Stats, vista Temporada)
+    card_photo_sent: str = ""  # igual que photo_sent, para la foto de la tarjeta
 
-    @property
-    def photo_key(self) -> str:
+    # Tipo de foto => (atributo de la ruta, atributo de lo enviado)
+    PHOTO_ATTRS = {"photo": ("photo", "photo_sent"), "card": ("card_photo", "card_photo_sent")}
+
+    def photo_key_for(self, kind: str = "photo") -> str:
         """Identifica la foto enviada: jugador, archivo y su versión (fecha y
         tamaño), para reenviarla si se reemplaza el archivo con otra imagen."""
-        if not self.photo:
+        path = getattr(self, self.PHOTO_ATTRS[kind][0])
+        if not path:
             return f"{self.player_id}|"
         try:
-            stat = os.stat(self.photo)
+            stat = os.stat(path)
             version = f"{stat.st_mtime_ns}|{stat.st_size}"
         except OSError:
             version = "?"
-        return f"{self.player_id}|{self.photo}|{version}"
+        return f"{self.player_id}|{path}|{version}"
+
+    def photo_pending_for(self, kind: str = "photo") -> bool:
+        """La foto de ese tipo (o quitarla) falta enviarla al sitio."""
+        if self.player_id is None:
+            return False
+        path_attr, sent_attr = self.PHOTO_ATTRS[kind]
+        sent, key = getattr(self, sent_attr), self.photo_key_for(kind)
+        if getattr(self, path_attr):
+            return sent != key
+        # Sin foto: sólo si se había enviado una de este jugador (hay que quitarla)
+        return sent.startswith(f"{self.player_id}|") and sent != key
+
+    def mark_photo_sent(self, kind: str, key: str) -> None:
+        setattr(self, self.PHOTO_ATTRS[kind][1], key)
+
+    @property
+    def photo_key(self) -> str:
+        return self.photo_key_for("photo")
 
     @property
     def photo_pending(self) -> bool:
-        """La foto (o quitarla) falta enviarla al sitio."""
-        if self.player_id is None:
-            return False
-        if self.photo:
-            return self.photo_sent != self.photo_key
-        # Sin foto: sólo si se había enviado una de este jugador (hay que quitarla)
-        return self.photo_sent.startswith(f"{self.player_id}|") and self.photo_sent != self.photo_key
+        return self.photo_pending_for("photo")
 
     def play(self, inning: int) -> PlateAppearance:
         """Jugada de la entrada (la crea vacía si no existe)."""
@@ -251,6 +268,26 @@ class BatterLine:
 
 
 COUNTING_STATS = ["pa", "ab", "r", "h", "rbi", "bb", "k", "lob", "doubles", "triples", "hr", "sb", "pk", "dp"]
+
+
+@dataclass
+class SeasonLine:
+    """Bateo de la temporada de un jugador (torneo en eljuegoperfecto.com)."""
+
+    g: int = 0
+    ab: int = 0
+    h: int = 0
+    hr: int = 0
+    rbi: int = 0
+    r: int = 0
+
+    @property
+    def avg(self) -> float:
+        return self.h / self.ab if self.ab else 0.0
+
+    def __add__(self, other: SeasonLine) -> SeasonLine:
+        return SeasonLine(*(getattr(self, f) + getattr(other, f)
+                            for f in ("g", "ab", "h", "hr", "rbi", "r")))
 
 
 def team_totals(lines: list[BatterLine]) -> BatterLine:

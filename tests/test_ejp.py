@@ -23,7 +23,7 @@ from boxscore.ejp_api import (
 )
 from boxscore.ejp_sync import game_team, scorecard_payload
 from boxscore.main_window import MainWindow
-from boxscore.models import Batter, PlateAppearance, TeamGame
+from boxscore.models import Batter, PlateAppearance, SeasonLine, TeamGame
 from boxscore.rosters import RosterStore
 from boxscore.storage import GameStorage
 
@@ -74,6 +74,12 @@ class FakeApi(BaseHTTPRequestHandler):
             return self._send(200, {"data": [{"id": 1, "name": "Liga", "total_innings": 9}]})
         if self.path == "/api/boxscore/games/9":
             return self._send(200, {"data": GAME_JSON})
+        if self.path == "/api/boxscore/tournaments/1/stats/batting":
+            row = {"g": 3, "ab": 10, "h": 4, "hr": 1, "rbi": 3, "r": 2, "avg": 0.4}
+            return self._send(200, {"date": "2026-12-03", "games": 3, "data": [
+                {"player_id": 1, "team_id": 10, **row},
+                {"player_id": 1, "team_id": 11, **row, "h": 1},     # también jugó con otro equipo
+                {"player_id": 2, "team_id": 10, **row, "hr": 0}]})
         self._send(404, {"message": "Not Found"})
 
 
@@ -213,6 +219,9 @@ class FakeClient:
 
     def game(self, game_id):
         return GameDetail.from_dict(GAME_JSON)
+
+    def season_stats(self, tournament_id):
+        return {1: SeasonLine(g=5, ab=20, h=7, hr=2, rbi=6, r=4)}
 
 
 def logged_window(tmp_path, monkeypatch):
@@ -610,3 +619,82 @@ def test_failed_photo_is_retried_by_timer(app, tmp_path, monkeypatch):
     assert window._photo_timer.isActive() and window._photo_timer.interval() == PHOTO_RETRY_MS
     window._photo_timer.timeout.emit()                      # reintento automático
     assert calls == [1, 1] and not batter.photo_pending
+
+
+# ------------------------------------------------- foto de tarjeta y temporada
+def test_season_stats_sum_rows_per_player(server):
+    client = EjpClient(server)
+    client.session = Session("1|abc", 5, "Jesús")
+    season = client.season_stats(1)
+    assert FakeApi.seen[-1][0] == "/api/boxscore/tournaments/1/stats/batting"
+    assert season[1] == SeasonLine(g=6, ab=20, h=5, hr=2, rbi=6, r=4)
+    assert f"{season[1].avg:.3f}" == "0.250" and season[2].hr == 0
+
+
+def test_card_photo_is_sent_apart_from_profile_photo(app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QColor, QImage
+    window, storage = logged_window(tmp_path, monkeypatch)
+    window._sync_runner = lambda job: job()
+    window.select_tournament(1)
+    window.select_game(9)
+    sent = []
+    window.client.upload_photo = lambda pid, content: sent.append(("photo", pid)) or "u"
+    window.client.upload_card_photo = lambda pid, content: sent.append(("card", pid, content)) or "u"
+    window.client.delete_card_photo = lambda pid: sent.append(("card", pid, None))
+    image = QImage(900, 1200, QImage.Format.Format_RGB32)
+    image.fill(QColor("navy"))
+    photo = tmp_path / "tarjeta.png"
+    image.save(str(photo))
+
+    batter = window.away.lineup[0][0]
+    window.away_panel.show_stats_window(batter)
+    stats = window.away_panel.stats_window
+    stats.set_view("season")
+    assert stats.photo_button.text() == "Subir foto de tarjeta"
+    stats.set_photo(str(photo))                              # en Temporada: la de tarjeta
+    assert batter.card_photo == str(photo) and batter.photo == ""
+    assert [s[:2] for s in sent] == [("card", 1)]
+    sent_image = QImage.fromData(sent[0][2])
+    assert (sent_image.width(), sent_image.height()) == (600, 840)
+    assert "Foto de tarjeta de Jesús Herrera enviada" in window.sync_label.text()
+    assert not batter.photo_pending_for("card") and not batter.photo_pending
+    assert stats.photo_button.text() == "Cambiar foto de tarjeta" and stats.remove_photo_button.isEnabled()
+    window.save()
+    saved = storage.load().away.lineup[0][0]
+    assert (saved.card_photo, saved.card_photo_sent) == (str(photo), batter.card_photo_sent)
+
+    stats.set_view("game")                                   # en Juego no hay foto de perfil
+    assert not stats.remove_photo_button.isEnabled() and stats.photo_button.text() == "Subir foto"
+    stats.set_view("season")
+    stats.set_photo("")
+    assert sent[-1] == ("card", 1, None) and batter.card_photo == ""
+
+
+def test_season_view_shows_tournament_stats(app, tmp_path, monkeypatch):
+    window = MainWindow(client=FakeClient())
+    batter = window.away.lineup[0][0]
+    window.away_panel.show_stats_window(batter)
+    stats = window.away_panel.stats_window
+    stats.set_view("season")                                 # sin sesión: el aviso
+    assert "Inicia sesión" in stats.season_note.text() and not stats.season_note.isHidden()
+
+    window, _ = logged_window(tmp_path, monkeypatch)
+    window._sync_runner = lambda job: job()
+    window.select_tournament(1)
+    window.select_game(9)
+    batter = window.away.lineup[0][0]                        # Jesús Herrera, player_id 1
+    window.away_panel.show_stats_window(batter)
+    stats = window.away_panel.stats_window
+    stats.set_view("season")
+    values = {attr: label.text() for attr, label in stats.season_values.items()}
+    assert values == {"g": "5", "avg": ".350", "hr": "2", "rbi": "6", "r": "4"}
+    assert stats.season_note.isHidden() and stats.stack.currentIndex() == 1
+    assert "VENADOS" in stats.season_kicker.text() and stats.season_name.text() == "JESÚS HERRERA"
+
+    # El otro equipo recibe la misma temporada y se vuelve a consultar al sincronizar
+    calls = []
+    window.client.season_stats = lambda tid: calls.append(tid) or {1: SeasonLine(g=6, ab=21, h=8)}
+    window.client.save_game = lambda game_id, payload: GameDetail.from_dict(GAME_JSON)
+    window._last_pushed = None
+    window.sync()
+    assert calls == [1] and stats.season_values["g"].text() == "6"

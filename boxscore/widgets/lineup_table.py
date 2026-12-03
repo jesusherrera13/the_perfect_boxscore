@@ -151,7 +151,7 @@ class LineupTable(QTableWidget):
     data_changed = Signal()      # cambió nombre/posición (para guardar el partido)
     slim_changed = Signal()      # cambió el modo Slim o la entrada que muestra
     stats_requested = Signal(object)  # botón Game Stats de un registro (Batter)
-    photo_changed = Signal(object)    # se cambió o quitó la foto de un jugador (Batter)
+    photo_changed = Signal(object, str)  # se cambió o quitó una foto: (Batter, "photo" o "card")
 
     def __init__(self, team: TeamGame, parent: QWidget | None = None):
         super().__init__(0, len(HEADERS), parent)
@@ -962,6 +962,11 @@ class LineupPanel(QWidget):
         # con la foto y las estadísticas de ese jugador en el partido.
         self.stats_window: PlayerStatsWindow | None = None
         self.stats_batter: Batter | None = None  # jugador que muestra la ventana
+        # Vista Temporada: bateo del torneo por jugador (lo consulta la ventana
+        # principal en eljuegoperfecto.com) y un aviso mientras no hay datos.
+        self.season: dict = {}
+        self.season_note = "Inicia sesión y elige un partido de eljuegoperfecto.com para ver la temporada."
+        self.season_requested: Callable[[], None] | None = None
         self.table.stats_requested.connect(self.show_stats_window)
         self.prev_inning_button = self._button("left", "Entrada anterior")
         self.next_inning_button = self._button("right", "Entrada siguiente")
@@ -1089,10 +1094,19 @@ class LineupPanel(QWidget):
         self.slim_button.setIcon(make_icon("expand" if slim else "compact", "#ffffff"))
         self.slim_button.setToolTip(FULL_TIP if slim else COMPACT_TIP)
 
-    def _photo_changed(self) -> None:
+    def _photo_changed(self, kind: str = "photo") -> None:
         self.table.data_changed.emit()
         if self.stats_window is not None and self.stats_window.batter is not None:
-            self.table.photo_changed.emit(self.stats_window.batter)
+            self.table.photo_changed.emit(self.stats_window.batter, kind)
+
+    def _view_changed(self, view: str) -> None:
+        if view == "season" and self.season_requested is not None:
+            self.season_requested()
+
+    def set_season(self, season: dict, note: str = "") -> None:
+        """Bateo de la temporada (player_id -> SeasonLine) y aviso para la vista Temporada."""
+        self.season, self.season_note = season, note
+        self._refresh_stats()
 
     def show_stats_window(self, batter: Batter) -> None:
         """Abre (o trae al frente) la ventana Game Stats con ``batter``."""
@@ -1101,7 +1115,10 @@ class LineupPanel(QWidget):
             # Hija del panel: se cierra con él (p. ej. al empezar un juego nuevo).
             self.stats_window = PlayerStatsWindow(STATS, stat_text, self)
             self.stats_window.on_photo_changed = self._photo_changed
+            self.stats_window.on_view_changed = self._view_changed
         self._refresh_stats()
+        if self.stats_window.view == "season":
+            self._view_changed("season")
         self.stats_window.show()
         self.stats_window.raise_()
         self.stats_window.activateWindow()
@@ -1114,11 +1131,17 @@ class LineupPanel(QWidget):
                      if any(b is batter for b in s)), None)
         if slot is None:  # se quitó del lineup (sustituto)
             self.stats_window.set_player(None)
+            self.stats_window.set_season(None)
             return
-        info = "  ·  ".join(x for x in (
-            batter.position, f"Turno {slot + 1}", self.table.team.name) if x)
+        team = self.table.team.name
+        info = "  ·  ".join(x for x in (batter.position, f"Turno {slot + 1}", team) if x)
         self.stats_window.set_player(batter, batter_line(batter, self.table.states, self.table.team),
-                                     info)
+                                     info, team)
+        season = self.season.get(batter.player_id) if batter.player_id is not None else None
+        note = self.season_note
+        if not note and batter.player_id is None:
+            note = "Jugador capturado a mano: elígelo del roster para ver su temporada."
+        self.stats_window.set_season(season, note)
 
     def _refresh_slim(self) -> None:
         table = self.table

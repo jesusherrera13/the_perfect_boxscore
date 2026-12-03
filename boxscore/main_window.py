@@ -76,7 +76,8 @@ class MainWindow(QMainWindow):
     # Resultado de un envío a eljuegoperfecto.com (hilo de red -> ventana):
     # (id del partido, cuerpo enviado en JSON, GameDetail devuelto o None, error).
     _sync_done = Signal(int, str, object, str)
-    _photo_done = Signal(object, str, str)  # (Batter, foto enviada "jugador|ruta", error o "")
+    _photo_done = Signal(object, str, str, str)  # (Batter, tipo, foto enviada "jugador|ruta…", error o "")
+    _season_done = Signal(object, object, str)  # (torneo, {player_id: SeasonLine} o None, error o "")
 
     def __init__(self, storage: GameStorage | None = None, client: EjpClient | None = None,
                  rosters: RosterStore | None = None) -> None:
@@ -125,7 +126,12 @@ class MainWindow(QMainWindow):
         self._sync_runner = lambda job: threading.Thread(target=job, daemon=True).start()
         self._sync_done.connect(self._on_sync_done)
         self._photo_done.connect(self._on_photo_done)
-        self._photo_busy: set[int] = set()   # id() de los bateadores con foto enviándose
+        self._photo_busy: set[tuple[int, str]] = set()   # (id() del bateador, tipo) enviándose
+        self._season_done.connect(self._on_season_done)
+        self._season: dict = {}          # bateo de la temporada del torneo del partido
+        self._season_tournament = None   # torneo de esos datos
+        self._season_wanted = False      # alguien abrió la vista Temporada
+        self._season_busy = False
         # Las fotos pendientes (p. ej. un envío que falló) se reintentan solas.
         self._photo_timer = QTimer(self, interval=PHOTO_RETRY_MS)
         self._photo_timer.timeout.connect(self.sync_pending_photos)
@@ -275,6 +281,9 @@ class MainWindow(QMainWindow):
             table.stats_changed.connect(self._schedule_sync)
             table.data_changed.connect(self._schedule_sync)
             table.photo_changed.connect(self.sync_photo)
+        for panel in (self.away_panel, self.home_panel):
+            panel.season_requested = self.refresh_season
+        self._show_season()
         self.header.team_name_changed.connect(self._schedule_sync)
         self.header.errors_changed.connect(self._schedule_sync)
 
@@ -324,6 +333,9 @@ class MainWindow(QMainWindow):
             # sesión: se manda con el siguiente cambio. Las fotos pendientes sí.
             self._last_pushed = self._sync_body()
             QTimer.singleShot(0, self.sync_pending_photos)
+            if self._season_wanted:
+                QTimer.singleShot(0, self.refresh_season)
+        self._show_season()
         self._update_title()
 
     def load_tournaments(self) -> None:
@@ -566,45 +578,56 @@ class MainWindow(QMainWindow):
             self._last_pushed = body
             self._game_detail = detail
             self._set_sync_status(self._synced_text())
+            if self._season_wanted:  # la temporada incluye lo que se acaba de guardar
+                self.refresh_season()
         again, self._sync_again = self._sync_again, False
         if again:
             self.sync()
 
-    # Foto del jugador: se sube recortada a vertical y reducida (el sitio la guarda en WebP).
-    PHOTO_UPLOAD_SIZE = (540, 660)
+    # Fotos del jugador: se suben recortadas a vertical y reducidas (el sitio las guarda en WebP).
+    PHOTO_UPLOAD_SIZE = (540, 660)       # perfil (vista Juego)
+    CARD_UPLOAD_SIZE = (600, 840)        # tarjeta de temporada (vista Temporada)
+    PHOTO_KINDS = ("photo", "card")
 
-    def sync_photo(self, batter) -> None:
-        """Manda al sitio la foto que se puso (o quitó) en Game Stats, si el
-        jugador es del roster de eljuegoperfecto.com, hay sesión y falta enviarla."""
+    def sync_photo(self, batter, kind: str = "photo") -> None:
+        """Manda al sitio la foto (de perfil o de tarjeta) que se puso o quitó en
+        Game Stats, si el jugador es del roster de eljuegoperfecto.com, hay sesión
+        y falta enviarla."""
         player_id = batter.player_id
-        if (self.client.session is None or not batter.photo_pending
-                or id(batter) in self._photo_busy):
+        busy = (id(batter), kind)
+        if (self.client.session is None or not batter.photo_pending_for(kind)
+                or busy in self._photo_busy):
             return
-        key = batter.photo_key
-        if key in self._photo_failed:
+        key = batter.photo_key_for(kind)
+        if f"{kind}:{key}" in self._photo_failed:
             return
+        card = kind == "card"
+        what = "la foto de tarjeta" if card else "la foto"
+        path = batter.card_photo if card else batter.photo
         content = None
-        if batter.photo:
-            content = photo_bytes(batter.photo, self.PHOTO_UPLOAD_SIZE)
+        if path:
+            content = photo_bytes(path, self.CARD_UPLOAD_SIZE if card else self.PHOTO_UPLOAD_SIZE)
             if content is None:
-                self._photo_failed.add(key)
-                self._set_sync_status(f"No se pudo leer la foto de {batter.name}.", error=True)
+                self._photo_failed.add(f"{kind}:{key}")
+                self._set_sync_status(f"No se pudo leer {what} de {batter.name}.", error=True)
                 return
-        self._photo_busy.add(id(batter))
-        self._set_sync_status(f"Enviando la foto de {batter.name or 'el jugador'}…")
+        self._photo_busy.add(busy)
+        self._set_sync_status(f"Enviando {what} de {batter.name or 'el jugador'}…")
+        prefix = "card_photo" if card else "photo"
+        client = self.client
 
         def job() -> None:
             try:
                 if content is None:
-                    self.client.delete_photo(player_id)
+                    getattr(client, f"delete_{prefix}")(player_id)
                 else:
-                    self.client.upload_photo(player_id, content)
+                    getattr(client, f"upload_{prefix}")(player_id, content)
             except ApiError as exc:
-                self._photo_done.emit(batter, key, str(exc))
+                self._photo_done.emit(batter, kind, key, str(exc))
             except Exception as exc:  # noqa: BLE001 - no debe tirar el hilo
-                self._photo_done.emit(batter, key, f"Error inesperado: {exc}")
+                self._photo_done.emit(batter, kind, key, f"Error inesperado: {exc}")
             else:
-                self._photo_done.emit(batter, key, "")
+                self._photo_done.emit(batter, kind, key, "")
 
         self._sync_runner(job)
 
@@ -615,22 +638,78 @@ class MainWindow(QMainWindow):
             return
         for team in (self.away, self.home):
             for batter in team.batters():
-                self.sync_photo(batter)
+                for kind in self.PHOTO_KINDS:
+                    self.sync_photo(batter, kind)
 
-    def _on_photo_done(self, batter, key: str, error: str) -> None:
-        self._photo_busy.discard(id(batter))
+    def _on_photo_done(self, batter, kind: str, key: str, error: str) -> None:
+        self._photo_busy.discard((id(batter), kind))
         name = batter.name or "el jugador"
+        what = "la foto de tarjeta" if kind == "card" else "la foto"
         if error:
-            self._set_sync_status(f"No se envió la foto de {name}: {error}", error=True)
+            self._set_sync_status(f"No se envió {what} de {name}: {error}", error=True)
             if self.client.session is None:
                 self._set_logged_in(False)
             return
-        batter.photo_sent = key
+        batter.mark_photo_sent(kind, key)
         self._schedule_save()
-        self._set_sync_status(f"Foto de {name} enviada a eljuegoperfecto.com "
+        label = "Foto de tarjeta" if kind == "card" else "Foto"
+        self._set_sync_status(f"{label} de {name} enviada a eljuegoperfecto.com "
                               f"{time.strftime('%H:%M:%S')}")
-        if batter.photo_pending:  # se cambió otra vez mientras se enviaba
-            self.sync_photo(batter)
+        if batter.photo_pending_for(kind):  # se cambió otra vez mientras se enviaba
+            self.sync_photo(batter, kind)
+
+    # --------------------------------------------------- vista Temporada
+    def refresh_season(self) -> None:
+        """Consulta el bateo de la temporada del torneo del partido (en un hilo)
+        para la vista Temporada de Game Stats."""
+        self._season_wanted = True
+        tournament_id = self._game_ref[0]
+        if self.client.session is None or tournament_id is None:
+            self._season = {}
+            self._season_tournament = None
+            self._show_season()
+            return
+        if self._season_busy:
+            return
+        self._season_busy = True
+        if self._season_tournament != tournament_id:
+            self._season = {}
+            self._show_season("Cargando la temporada…")
+
+        def job() -> None:
+            try:
+                season = self.client.season_stats(tournament_id)
+            except ApiError as exc:
+                self._season_done.emit(tournament_id, None, str(exc))
+            except Exception as exc:  # noqa: BLE001 - no debe tirar el hilo
+                self._season_done.emit(tournament_id, None, f"Error inesperado: {exc}")
+            else:
+                self._season_done.emit(tournament_id, season, "")
+
+        self._sync_runner(job)
+
+    def _on_season_done(self, tournament_id, season, error: str) -> None:
+        self._season_busy = False
+        if error:
+            self._show_season(f"No se pudo consultar la temporada: {error}")
+            if self.client.session is None:
+                self._set_logged_in(False)
+            return
+        self._season, self._season_tournament = season, tournament_id
+        self._show_season()
+
+    def _show_season(self, note: str | None = None) -> None:
+        """Pasa la temporada a los dos equipos (con su aviso, si no hay datos)."""
+        if note is None:
+            if self.client.session is None or self._game_ref[0] is None:
+                note = "Inicia sesión y elige un partido de eljuegoperfecto.com para ver la temporada."
+            elif self._season_tournament != self._game_ref[0]:
+                note = "Cargando la temporada…" if self._season_busy else ""
+            else:
+                note = ""
+        season = self._season if self._season_tournament == self._game_ref[0] else {}
+        for panel in (self.away_panel, self.home_panel):
+            panel.set_season(season, note)
 
     def flush_sync(self) -> None:
         """Al cerrar: manda lo pendiente (sin hilo) si hay sesión y no hay envío en curso."""

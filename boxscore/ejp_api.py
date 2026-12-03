@@ -16,6 +16,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass, field
 
+from boxscore.models import SeasonLine
 from boxscore.app_info import APP_NAME, APP_VERSION, SITE_URL
 
 CLIENT_HEADER = "X-Client"
@@ -332,6 +333,26 @@ class EjpClient:
 
     def delete_photo(self, player_id: int) -> None:
         self._request("DELETE", f"/boxscore/players/{int(player_id)}/photo")
+
+    def upload_card_photo(self, player_id: int, content: bytes, file_name: str = "tarjeta.jpg",
+                          content_type: str = "image/jpeg") -> str | None:
+        """Sube la foto de la tarjeta de temporada (Game Stats, vista Temporada)."""
+        data = self._request("POST", f"/boxscore/players/{int(player_id)}/card-photo",
+                             files={"photo": (file_name, content, content_type)})
+        return data.get("card_photo_url")
+
+    def delete_card_photo(self, player_id: int) -> None:
+        self._request("DELETE", f"/boxscore/players/{int(player_id)}/card-photo")
+
+    def season_stats(self, tournament_id: int) -> dict[int, SeasonLine]:
+        """Bateo de la temporada por jugador (suma de sus renglones por equipo)."""
+        data = self._request("GET", f"/boxscore/tournaments/{int(tournament_id)}/stats/batting")
+        season: dict[int, SeasonLine] = {}
+        for row in data.get("data", []):
+            line = SeasonLine(**{f: int(row.get(f) or 0) for f in ("g", "ab", "h", "hr", "rbi", "r")})
+            pid = int(row["player_id"])
+            season[pid] = season[pid] + line if pid in season else line
+        return season
 
     def save_game(self, game_id: int, payload: dict) -> GameDetail:
         """Guarda el scorecard (ver ``boxscore.ejp_sync.scorecard_payload``)."""
