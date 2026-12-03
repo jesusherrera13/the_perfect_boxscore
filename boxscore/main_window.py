@@ -7,8 +7,19 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QStandardPaths, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QKeySequence
+from PySide6.QtCore import (
+    QBuffer,
+    QEvent,
+    QIODevice,
+    QObject,
+    QPoint,
+    QStandardPaths,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QImage, QKeySequence
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -44,10 +55,27 @@ SAVE_DELAY_MS = 300  # agrupa ráfagas de cambios en una sola escritura
 SYNC_DELAY_MS = 1500  # y en un solo envío a eljuegoperfecto.com
 
 
+def photo_bytes(path: str, size: tuple[int, int]) -> bytes | None:
+    """Foto recortada al centro al tamaño ``size`` (vertical), en JPEG."""
+    image = QImage(path)
+    if image.isNull():
+        return None
+    width, height = size
+    scaled = image.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                          Qt.TransformationMode.SmoothTransformation)
+    x, y = (scaled.width() - width) // 2, (scaled.height() - height) // 2
+    cropped = scaled.copy(x, y, width, height)
+    buffer = QBuffer()
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    cropped.save(buffer, "JPEG", 90)
+    return bytes(buffer.data())
+
+
 class MainWindow(QMainWindow):
     # Resultado de un envío a eljuegoperfecto.com (hilo de red -> ventana):
     # (id del partido, cuerpo enviado en JSON, GameDetail devuelto o None, error).
     _sync_done = Signal(int, str, object, str)
+    _photo_done = Signal(str, str)  # (jugador, error o "")
 
     def __init__(self, storage: GameStorage | None = None, client: EjpClient | None = None,
                  rosters: RosterStore | None = None) -> None:
@@ -95,6 +123,7 @@ class MainWindow(QMainWindow):
         self._sync_again = False
         self._sync_runner = lambda job: threading.Thread(target=job, daemon=True).start()
         self._sync_done.connect(self._on_sync_done)
+        self._photo_done.connect(self._on_photo_done)
         self.sync_label = QLabel(objectName="syncLabel")
         self.statusBar().addPermanentWidget(self.sync_label)
         # Fila 1: datos del juego (equipos, exportar, OBS).
@@ -238,6 +267,7 @@ class MainWindow(QMainWindow):
         for table in (self.away_table, self.home_table):
             table.stats_changed.connect(self._schedule_sync)
             table.data_changed.connect(self._schedule_sync)
+            table.photo_changed.connect(self.sync_photo)
         self.header.team_name_changed.connect(self._schedule_sync)
         self.header.errors_changed.connect(self._schedule_sync)
 
@@ -529,6 +559,48 @@ class MainWindow(QMainWindow):
         again, self._sync_again = self._sync_again, False
         if again:
             self.sync()
+
+    # Foto del jugador: se sube recortada a vertical y reducida (el sitio la guarda en WebP).
+    PHOTO_UPLOAD_SIZE = (540, 660)
+
+    def sync_photo(self, batter) -> None:
+        """Manda al sitio la foto que se puso (o quitó) en Game Stats, si el
+        jugador es del roster de eljuegoperfecto.com y hay sesión."""
+        player_id = batter.player_id
+        if self.client.session is None or player_id is None:
+            return
+        content = None
+        if batter.photo:
+            content = photo_bytes(batter.photo, self.PHOTO_UPLOAD_SIZE)
+            if content is None:
+                self._set_sync_status(f"No se pudo leer la foto de {batter.name}.", error=True)
+                return
+        name = batter.name or "el jugador"
+        self._set_sync_status(f"Enviando la foto de {name}…")
+
+        def job() -> None:
+            try:
+                if content is None:
+                    self.client.delete_photo(player_id)
+                else:
+                    self.client.upload_photo(player_id, content)
+            except ApiError as exc:
+                self._photo_done.emit(name, str(exc))
+            except Exception as exc:  # noqa: BLE001 - no debe tirar el hilo
+                self._photo_done.emit(name, f"Error inesperado: {exc}")
+            else:
+                self._photo_done.emit(name, "")
+
+        self._sync_runner(job)
+
+    def _on_photo_done(self, name: str, error: str) -> None:
+        if error:
+            self._set_sync_status(f"No se envió la foto de {name}: {error}", error=True)
+            if self.client.session is None:
+                self._set_logged_in(False)
+        else:
+            self._set_sync_status(f"Foto de {name} enviada a eljuegoperfecto.com "
+                                  f"{time.strftime('%H:%M:%S')}")
 
     def flush_sync(self) -> None:
         """Al cerrar: manda lo pendiente (sin hilo) si hay sesión y no hay envío en curso."""

@@ -49,7 +49,11 @@ class FakeApi(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length) or b"{}")
+        raw = self.rfile.read(length)
+        if self.headers.get("Content-Type", "").startswith("multipart/"):
+            FakeApi.seen.append((self.path, dict(self.headers), raw))
+            return self._send(200, {"player_id": 7, "photo_url": "http://x/storage/players/a.webp"})
+        body = json.loads(raw or b"{}")
         FakeApi.seen.append((self.path, dict(self.headers), body))
         if self.headers.get("X-Client") != "the-perfect-boxscore":
             return self._send(403, {"message": "Cliente no autorizado"})
@@ -496,3 +500,46 @@ def test_label_keeps_notation_saved_with_letter():
     assert PlateAppearance(result="FO", notation="F9").label() == "F9"
     assert PlateAppearance(result="FO", notation="9").label() == "F9"
     assert PlateAppearance(result="LO", notation="L5").label() == "L5"
+
+
+# ------------------------------------------------------------ foto del jugador
+def test_upload_photo_sends_multipart_with_token(server):
+    client = EjpClient(server)
+    client.session = Session("1|abc", 5, "Jesús")
+    url = client.upload_photo(7, b"\xff\xd8JPEGDATA", "foto.jpg", "image/jpeg")
+    path, headers, body = FakeApi.seen[-1]
+    assert path == "/api/boxscore/players/7/photo" and url == "http://x/storage/players/a.webp"
+    assert headers["Content-Type"].startswith("multipart/form-data; boundary=")
+    assert headers["Authorization"] == "Bearer 1|abc"
+    assert b'name="photo"; filename="foto.jpg"' in body and b"\xff\xd8JPEGDATA" in body
+
+
+def test_photo_change_is_sent_for_roster_players(app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QColor, QImage
+    window, _ = logged_window(tmp_path, monkeypatch)
+    window._sync_runner = lambda job: job()
+    window.select_tournament(1)
+    window.select_game(9)
+    sent = []
+    window.client.upload_photo = lambda player_id, content: sent.append((player_id, content)) or "u"
+    window.client.delete_photo = lambda player_id: sent.append((player_id, None))
+    image = QImage(900, 1200, QImage.Format.Format_RGB32)
+    image.fill(QColor("red"))
+    photo = tmp_path / "foto.png"
+    image.save(str(photo))
+
+    batter = window.away.lineup[0][0]                      # Jesús Herrera, player_id 1
+    window.away_panel.show_stats_window(batter)
+    window.away_panel.stats_window.set_photo(str(photo))
+    assert sent[0][0] == 1 and sent[0][1][:2] == b"\xff\xd8"   # JPEG
+    sent_image = QImage.fromData(sent[0][1])
+    assert (sent_image.width(), sent_image.height()) == (540, 660)
+    assert "Foto de Jesús Herrera enviada" in window.sync_label.text()
+
+    window.away_panel.stats_window.set_photo("")
+    assert sent[-1] == (1, None)
+
+    manual = window.away.lineup[1][1]                      # "Emergente" sin jugador del roster
+    window.away_panel.show_stats_window(manual)
+    window.away_panel.stats_window.set_photo(str(photo))
+    assert len(sent) == 2

@@ -151,6 +151,7 @@ class LineupTable(QTableWidget):
     data_changed = Signal()      # cambió nombre/posición (para guardar el partido)
     slim_changed = Signal()      # cambió el modo Slim o la entrada que muestra
     stats_requested = Signal(object)  # botón Game Stats de un registro (Batter)
+    photo_changed = Signal(object)    # se cambió o quitó la foto de un jugador (Batter)
 
     def __init__(self, team: TeamGame, parent: QWidget | None = None):
         super().__init__(0, len(HEADERS), parent)
@@ -1088,13 +1089,18 @@ class LineupPanel(QWidget):
         self.slim_button.setIcon(make_icon("expand" if slim else "compact", "#ffffff"))
         self.slim_button.setToolTip(FULL_TIP if slim else COMPACT_TIP)
 
+    def _photo_changed(self) -> None:
+        self.table.data_changed.emit()
+        if self.stats_window is not None and self.stats_window.batter is not None:
+            self.table.photo_changed.emit(self.stats_window.batter)
+
     def show_stats_window(self, batter: Batter) -> None:
         """Abre (o trae al frente) la ventana Game Stats con ``batter``."""
         self.stats_batter = batter
         if self.stats_window is None:
             # Hija del panel: se cierra con él (p. ej. al empezar un juego nuevo).
             self.stats_window = PlayerStatsWindow(STATS, stat_text, self)
-            self.stats_window.on_photo_changed = self.table.data_changed.emit
+            self.stats_window.on_photo_changed = self._photo_changed
         self._refresh_stats()
         self.stats_window.show()
         self.stats_window.raise_()

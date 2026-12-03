@@ -13,6 +13,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 
 from boxscore.app_info import APP_NAME, APP_VERSION, SITE_URL
@@ -229,14 +230,26 @@ class EjpClient:
     def logged_in(self) -> bool:
         return self.session is not None
 
-    def _request(self, method: str, path: str, body: dict | None = None) -> dict:
+    def _request(self, method: str, path: str, body: dict | None = None,
+                 files: dict[str, tuple[str, bytes, str]] | None = None) -> dict:
+        """``files``: {campo: (nombre, bytes, tipo)} se manda como multipart/form-data."""
         headers = {
             "Accept": "application/json",
             "User-Agent": f"{APP_NAME.replace(' ', '')}/{APP_VERSION}",
             CLIENT_HEADER: CLIENT_ID,
         }
         data = None
-        if body is not None:
+        if files:
+            boundary = f"----PerfectBoxscore{uuid.uuid4().hex}"
+            parts = []
+            for field_name, (file_name, content, content_type) in files.items():
+                parts.append(
+                    f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; '
+                    f'filename="{file_name}"\r\nContent-Type: {content_type}\r\n\r\n'.encode()
+                    + content + b"\r\n")
+            data = b"".join(parts) + f"--{boundary}--\r\n".encode()
+            headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        elif body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         if self.session is not None:
@@ -309,6 +322,16 @@ class EjpClient:
 
     def game(self, game_id: int) -> GameDetail:
         return GameDetail.from_dict(self._request("GET", f"/boxscore/games/{int(game_id)}")["data"])
+
+    def upload_photo(self, player_id: int, content: bytes, file_name: str = "foto.jpg",
+                     content_type: str = "image/jpeg") -> str | None:
+        """Sube la foto del jugador (ventana Game Stats); regresa su URL en el sitio."""
+        data = self._request("POST", f"/boxscore/players/{int(player_id)}/photo",
+                             files={"photo": (file_name, content, content_type)})
+        return data.get("photo_url")
+
+    def delete_photo(self, player_id: int) -> None:
+        self._request("DELETE", f"/boxscore/players/{int(player_id)}/photo")
 
     def save_game(self, game_id: int, payload: dict) -> GameDetail:
         """Guarda el scorecard (ver ``boxscore.ejp_sync.scorecard_payload``)."""
