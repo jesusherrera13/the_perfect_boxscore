@@ -192,6 +192,22 @@ class Batter:
     plays: dict[int, PlateAppearance] = field(default_factory=dict)
     photo: str = ""  # ruta de la foto (ventana Game Stats); "" = sin foto
     player_id: int | None = None  # jugador en eljuegoperfecto.com (None = capturado a mano)
+    # Foto que ya está en eljuegoperfecto.com: "jugador|ruta" ("" = nunca se envió).
+    photo_sent: str = ""
+
+    @property
+    def photo_key(self) -> str:
+        return f"{self.player_id}|{self.photo}"
+
+    @property
+    def photo_pending(self) -> bool:
+        """La foto (o quitarla) falta enviarla al sitio."""
+        if self.player_id is None:
+            return False
+        if self.photo:
+            return self.photo_sent != self.photo_key
+        # Sin foto: sólo si se había enviado una de este jugador (hay que quitarla)
+        return self.photo_sent.startswith(f"{self.player_id}|") and self.photo_sent != self.photo_key
 
     def play(self, inning: int) -> PlateAppearance:
         """Jugada de la entrada (la crea vacía si no existe)."""

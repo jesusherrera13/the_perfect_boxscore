@@ -543,3 +543,31 @@ def test_photo_change_is_sent_for_roster_players(app, tmp_path, monkeypatch):
     window.away_panel.show_stats_window(manual)
     window.away_panel.stats_window.set_photo(str(photo))
     assert len(sent) == 2
+
+
+def test_pending_photos_are_sent_after_login_and_remembered(app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QColor, QImage
+    image = QImage(300, 400, QImage.Format.Format_RGB32)
+    image.fill(QColor("blue"))
+    photo = tmp_path / "foto.png"
+    image.save(str(photo))
+    storage = GameStorage(tmp_path / "partido.json")
+    window = MainWindow(storage, client=FakeClient())
+    sent = []
+    window.client.upload_photo = lambda player_id, content: sent.append(player_id) or "u"
+    window._sync_runner = lambda job: job()
+    batter = window.away.lineup[0][0]
+    batter.name, batter.player_id, batter.photo = "Jesús Herrera", 1, str(photo)
+    window.away_panel.show_stats_window(batter)
+    window.away_panel.stats_window.set_photo(str(photo))    # sin sesión: no se envía
+    assert sent == [] and batter.photo_pending
+
+    monkeypatch.setattr("boxscore.main_window.LoginDialog.exec",
+                        lambda self: (self.client.login("j", "x"), self.DialogCode.Accepted)[1])
+    window.show_login()
+    app.processEvents()                                      # fotos pendientes tras el login
+    assert sent == [1] and not batter.photo_pending
+    window.save()
+    assert storage.load().away.lineup[0][0].photo_sent == f"1|{photo}"
+    window.sync()
+    assert sent == [1]                                       # ya enviada: no se repite

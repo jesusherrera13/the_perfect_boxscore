@@ -129,6 +129,7 @@ def batter_to_dict(batter: Batter) -> dict:
         "position": batter.position,
         "entered_inning": batter.entered_inning,
         "photo": batter.photo,
+        "photo_sent": batter.photo_sent,
         "player_id": batter.player_id,
         # Solo jugadas capturadas; las llaves JSON son texto.
         "plays": {str(i): play_to_dict(p) for i, p in sorted(batter.plays.items()) if p.is_set},
@@ -144,6 +145,7 @@ def batter_from_dict(data: dict) -> Batter:
         plays={int(i): play_from_dict(p) for i, p in data.get("plays", {}).items()},
         photo=str(data.get("photo", "")),
         player_id=_opt_int(data.get("player_id")),
+        photo_sent=str(data.get("photo_sent", "")),
     )
 
 

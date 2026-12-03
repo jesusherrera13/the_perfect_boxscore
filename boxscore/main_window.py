@@ -75,7 +75,7 @@ class MainWindow(QMainWindow):
     # Resultado de un envío a eljuegoperfecto.com (hilo de red -> ventana):
     # (id del partido, cuerpo enviado en JSON, GameDetail devuelto o None, error).
     _sync_done = Signal(int, str, object, str)
-    _photo_done = Signal(str, str)  # (jugador, error o "")
+    _photo_done = Signal(object, str, str)  # (Batter, foto enviada "jugador|ruta", error o "")
 
     def __init__(self, storage: GameStorage | None = None, client: EjpClient | None = None,
                  rosters: RosterStore | None = None) -> None:
@@ -124,6 +124,8 @@ class MainWindow(QMainWindow):
         self._sync_runner = lambda job: threading.Thread(target=job, daemon=True).start()
         self._sync_done.connect(self._on_sync_done)
         self._photo_done.connect(self._on_photo_done)
+        self._photo_busy: set[int] = set()   # id() de los bateadores con foto enviándose
+        self._photo_failed: set[str] = set()  # fotos que no se pudieron leer (no se reintentan)
         self.sync_label = QLabel(objectName="syncLabel")
         self.statusBar().addPermanentWidget(self.sync_label)
         # Fila 1: datos del juego (equipos, exportar, OBS).
@@ -314,8 +316,9 @@ class MainWindow(QMainWindow):
             self._set_sync_status("")
         else:
             # Lo que ya está en la computadora no se sube sólo por iniciar
-            # sesión: se manda con el siguiente cambio.
+            # sesión: se manda con el siguiente cambio. Las fotos pendientes sí.
             self._last_pushed = self._sync_body()
+            QTimer.singleShot(0, self.sync_pending_photos)
         self._update_title()
 
     def load_tournaments(self) -> None:
@@ -497,8 +500,10 @@ class MainWindow(QMainWindow):
             self._sync_timer.start()
 
     def sync(self) -> None:
-        """Manda el lineup y las jugadas a eljuegoperfecto.com si cambiaron."""
+        """Manda el lineup y las jugadas a eljuegoperfecto.com si cambiaron
+        (y las fotos que falten)."""
         self._sync_timer.stop()
+        self.sync_pending_photos()
         game_id = self._game_ref[1]
         if self.client.session is None or game_id is None:
             return
@@ -565,18 +570,23 @@ class MainWindow(QMainWindow):
 
     def sync_photo(self, batter) -> None:
         """Manda al sitio la foto que se puso (o quitó) en Game Stats, si el
-        jugador es del roster de eljuegoperfecto.com y hay sesión."""
+        jugador es del roster de eljuegoperfecto.com, hay sesión y falta enviarla."""
         player_id = batter.player_id
-        if self.client.session is None or player_id is None:
+        if (self.client.session is None or not batter.photo_pending
+                or id(batter) in self._photo_busy):
+            return
+        key = batter.photo_key
+        if key in self._photo_failed:
             return
         content = None
         if batter.photo:
             content = photo_bytes(batter.photo, self.PHOTO_UPLOAD_SIZE)
             if content is None:
+                self._photo_failed.add(key)
                 self._set_sync_status(f"No se pudo leer la foto de {batter.name}.", error=True)
                 return
-        name = batter.name or "el jugador"
-        self._set_sync_status(f"Enviando la foto de {name}…")
+        self._photo_busy.add(id(batter))
+        self._set_sync_status(f"Enviando la foto de {batter.name or 'el jugador'}…")
 
         def job() -> None:
             try:
@@ -585,22 +595,37 @@ class MainWindow(QMainWindow):
                 else:
                     self.client.upload_photo(player_id, content)
             except ApiError as exc:
-                self._photo_done.emit(name, str(exc))
+                self._photo_done.emit(batter, key, str(exc))
             except Exception as exc:  # noqa: BLE001 - no debe tirar el hilo
-                self._photo_done.emit(name, f"Error inesperado: {exc}")
+                self._photo_done.emit(batter, key, f"Error inesperado: {exc}")
             else:
-                self._photo_done.emit(name, "")
+                self._photo_done.emit(batter, key, "")
 
         self._sync_runner(job)
 
-    def _on_photo_done(self, name: str, error: str) -> None:
+    def sync_pending_photos(self) -> None:
+        """Fotos de los jugadores del partido que aún no están en el sitio
+        (puestas sin sesión, antes de que el sitio las aceptara o con error)."""
+        if self.client.session is None:
+            return
+        for team in (self.away, self.home):
+            for batter in team.batters():
+                self.sync_photo(batter)
+
+    def _on_photo_done(self, batter, key: str, error: str) -> None:
+        self._photo_busy.discard(id(batter))
+        name = batter.name or "el jugador"
         if error:
             self._set_sync_status(f"No se envió la foto de {name}: {error}", error=True)
             if self.client.session is None:
                 self._set_logged_in(False)
-        else:
-            self._set_sync_status(f"Foto de {name} enviada a eljuegoperfecto.com "
-                                  f"{time.strftime('%H:%M:%S')}")
+            return
+        batter.photo_sent = key
+        self._schedule_save()
+        self._set_sync_status(f"Foto de {name} enviada a eljuegoperfecto.com "
+                              f"{time.strftime('%H:%M:%S')}")
+        if batter.photo_pending:  # se cambió otra vez mientras se enviaba
+            self.sync_photo(batter)
 
     def flush_sync(self) -> None:
         """Al cerrar: manda lo pendiente (sin hilo) si hay sesión y no hay envío en curso."""
