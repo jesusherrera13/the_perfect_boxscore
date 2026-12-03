@@ -53,6 +53,7 @@ AWAY_TAB, HOME_TAB = 0, 1
 
 SAVE_DELAY_MS = 300  # agrupa ráfagas de cambios en una sola escritura
 SYNC_DELAY_MS = 1500  # y en un solo envío a eljuegoperfecto.com
+PHOTO_RETRY_MS = 30_000  # reintento de las fotos que no se pudieron enviar
 
 
 def photo_bytes(path: str, size: tuple[int, int]) -> bytes | None:
@@ -125,6 +126,10 @@ class MainWindow(QMainWindow):
         self._sync_done.connect(self._on_sync_done)
         self._photo_done.connect(self._on_photo_done)
         self._photo_busy: set[int] = set()   # id() de los bateadores con foto enviándose
+        # Las fotos pendientes (p. ej. un envío que falló) se reintentan solas.
+        self._photo_timer = QTimer(self, interval=PHOTO_RETRY_MS)
+        self._photo_timer.timeout.connect(self.sync_pending_photos)
+        self._photo_timer.start()
         self._photo_failed: set[str] = set()  # fotos que no se pudieron leer (no se reintentan)
         self.sync_label = QLabel(objectName="syncLabel")
         self.statusBar().addPermanentWidget(self.sync_label)

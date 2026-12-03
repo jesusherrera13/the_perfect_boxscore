@@ -568,6 +568,45 @@ def test_pending_photos_are_sent_after_login_and_remembered(app, tmp_path, monke
     app.processEvents()                                      # fotos pendientes tras el login
     assert sent == [1] and not batter.photo_pending
     window.save()
-    assert storage.load().away.lineup[0][0].photo_sent == f"1|{photo}"
+    assert storage.load().away.lineup[0][0].photo_sent == batter.photo_key
+    assert batter.photo_key.startswith(f"1|{photo}|")
     window.sync()
     assert sent == [1]                                       # ya enviada: no se repite
+
+    # Se reemplaza el archivo con otra imagen (mismo nombre): se vuelve a enviar
+    import os
+    image.fill(QColor("green"))
+    image.save(str(photo))
+    stat = os.stat(photo)
+    os.utime(photo, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    assert batter.photo_pending
+    window.sync_pending_photos()
+    assert sent == [1, 1]
+
+
+def test_failed_photo_is_retried_by_timer(app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QColor, QImage
+    from boxscore.main_window import PHOTO_RETRY_MS
+    image = QImage(300, 400, QImage.Format.Format_RGB32)
+    image.fill(QColor("blue"))
+    photo = tmp_path / "foto.jpg"
+    image.save(str(photo))
+    window, _ = logged_window(tmp_path, monkeypatch)
+    window._sync_runner = lambda job: job()
+    calls = []
+
+    def flaky(player_id, content):
+        calls.append(player_id)
+        if len(calls) == 1:
+            raise ApiError("Error del servidor", 500)
+        return "u"
+    window.client.upload_photo = flaky
+    batter = window.away.lineup[0][0]
+    batter.name, batter.player_id = "Jesús Herrera", 1
+    window.away_panel.show_stats_window(batter)
+    window.away_panel.stats_window.set_photo(str(photo))
+    assert calls == [1] and batter.photo_pending
+    assert "No se envió la foto" in window.sync_label.text()
+    assert window._photo_timer.isActive() and window._photo_timer.interval() == PHOTO_RETRY_MS
+    window._photo_timer.timeout.emit()                      # reintento automático
+    assert calls == [1, 1] and not batter.photo_pending

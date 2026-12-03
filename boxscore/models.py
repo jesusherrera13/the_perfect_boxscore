@@ -1,6 +1,8 @@
 """Modelo de datos del box score / scorecard."""
 from __future__ import annotations
 
+import os
+
 from dataclasses import dataclass, field
 
 INNINGS = 9
@@ -192,12 +194,21 @@ class Batter:
     plays: dict[int, PlateAppearance] = field(default_factory=dict)
     photo: str = ""  # ruta de la foto (ventana Game Stats); "" = sin foto
     player_id: int | None = None  # jugador en eljuegoperfecto.com (None = capturado a mano)
-    # Foto que ya está en eljuegoperfecto.com: "jugador|ruta" ("" = nunca se envió).
+    # Foto que ya está en eljuegoperfecto.com: "jugador|ruta|fecha|tamaño" ("" = nunca se envió).
     photo_sent: str = ""
 
     @property
     def photo_key(self) -> str:
-        return f"{self.player_id}|{self.photo}"
+        """Identifica la foto enviada: jugador, archivo y su versión (fecha y
+        tamaño), para reenviarla si se reemplaza el archivo con otra imagen."""
+        if not self.photo:
+            return f"{self.player_id}|"
+        try:
+            stat = os.stat(self.photo)
+            version = f"{stat.st_mtime_ns}|{stat.st_size}"
+        except OSError:
+            version = "?"
+        return f"{self.player_id}|{self.photo}|{version}"
 
     @property
     def photo_pending(self) -> bool:
