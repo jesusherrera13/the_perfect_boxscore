@@ -62,7 +62,10 @@ from boxscore.scorecard import (
     dp_candidates,
     next_cell,
     pinch_run_play,
+    missing_continuation,
     previous_cell,
+    runs_by_inning,
+    unused_continuations,
 )
 from boxscore.storage import play_from_dict, play_to_dict
 from boxscore.widgets.diamond import CURRENT_ROLE, DIAMOND_ROLE, DiamondDelegate, DiamondInfo
@@ -76,9 +79,11 @@ STATS = [
 ]
 RATE_STATS = {"avg"}  # se muestran como .333
 COL_NAME, COL_POS = 0, 1
-FIRST_INNING_COL = 2
-FIRST_STAT_COL = FIRST_INNING_COL + INNINGS
-HEADERS = ["Jugador", "Pos"] + [str(i) for i in range(1, INNINGS + 1)] + [h for h, _ in STATS]
+# Columnas AB … AVG (ocultas) antes de las entradas: las de entrada van al
+# final porque cambian de número (vuelta al orden: "6 (2)").
+FIRST_STAT_COL = 2
+FIRST_INNING_COL = FIRST_STAT_COL + len(STATS)
+HEADERS = ["Jugador", "Pos"] + [h for h, _ in STATS] + [str(i) for i in range(1, INNINGS + 1)]
 
 # Anchos de columna (px)
 NAME_COL_WIDTH = 220  # nombre + botón Game Stats
@@ -154,7 +159,7 @@ class LineupTable(QTableWidget):
     photo_changed = Signal(object, str)  # se cambió o quitó una foto: (Batter, "photo" o "card")
 
     def __init__(self, team: TeamGame, parent: QWidget | None = None):
-        super().__init__(0, len(HEADERS), parent)
+        super().__init__(0, FIRST_INNING_COL + team.n_columns, parent)
         self.setObjectName("lineupTable")
         self.team = team
         self._selected: Batter | None = None
@@ -178,7 +183,6 @@ class LineupTable(QTableWidget):
         # Roster del equipo (eljuegoperfecto.com): se ofrece al escribir el nombre.
         self.roster: list[RosterPlayer] = []
 
-        self.setHorizontalHeaderLabels(HEADERS)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -192,9 +196,6 @@ class LineupTable(QTableWidget):
         header.resizeSection(COL_NAME, NAME_COL_WIDTH)
         header.resizeSection(COL_POS, POS_COL_WIDTH)
         self._diamond_delegate = DiamondDelegate(self)
-        for i in range(INNINGS):
-            header.resizeSection(FIRST_INNING_COL + i, INNING_COL_WIDTH)
-            self.setItemDelegateForColumn(FIRST_INNING_COL + i, self._diamond_delegate)
         for i, (_, attr) in enumerate(STATS):
             if attr in RATE_STATS:
                 header.resizeSection(FIRST_STAT_COL + i, RATE_COL_WIDTH)
@@ -222,8 +223,27 @@ class LineupTable(QTableWidget):
             for sub_idx, batter in enumerate(slot)
         ]
 
+    def _sync_columns(self) -> None:
+        """Columnas de entrada según ``team.columns`` (una más en cada vuelta al orden)."""
+        n = self.team.n_columns
+        self.setColumnCount(FIRST_INNING_COL + n)
+        self.setHorizontalHeaderLabels(
+            ["Jugador", "Pos"] + [h for h, _ in STATS]
+            + [self.team.column_label(c) for c in range(1, n + 1)])
+        header = self.horizontalHeader()
+        for c in range(1, n + 1):
+            col = FIRST_INNING_COL + c - 1
+            header.resizeSection(col, INNING_COL_WIDTH)
+            self.setItemDelegateForColumn(col, self._diamond_delegate)
+            if self.team.is_continuation(c):
+                inning = self.team.inning_of(c)
+                self.horizontalHeaderItem(col).setToolTip(
+                    f"Sigue la {inning}ª entrada: el orden al bat dio la vuelta "
+                    f"({self.team.column_round(c)}ª vuelta)")
+
     def rebuild(self) -> None:
         """Reconstruye las filas a partir del modelo (tras mover/agregar/quitar)."""
+        self._sync_columns()
         self.clearSpans()
         self.clearContents()
         self._inning_combos: list[tuple[Batter, QComboBox]] = []
@@ -284,7 +304,7 @@ class LineupTable(QTableWidget):
         if self.roster:
             self._attach_roster(name, pos, batter)
 
-        for i in range(INNINGS):
+        for i in range(self.team.n_columns):
             item = QTableWidgetItem()
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.setItem(row, FIRST_INNING_COL + i, item)
@@ -382,8 +402,8 @@ class LineupTable(QTableWidget):
         combo = QComboBox(objectName="inningCombo")
         combo.setToolTip("Entrada en que entró el sustituto")
         combo.addItem("", None)
-        for inning in range(1, INNINGS + 1):
-            combo.addItem(str(inning), inning)
+        for column in range(1, self.team.n_columns + 1):  # "6 (2)": vuelta al orden
+            combo.addItem(self.team.column_label(column), column)
         combo.setCurrentIndex(max(combo.findData(batter.entered_inning), 0))
         combo.currentIndexChanged.connect(
             lambda _, c=combo, b=batter: self._on_entered_changed(b, c.currentData())
@@ -395,7 +415,7 @@ class LineupTable(QTableWidget):
         bold = QFont()
         bold.setBold(True)
         for row, caption in ((first, "Totales"), (first + 1, "LOB")):
-            for col in range(len(HEADERS)):
+            for col in range(self.columnCount()):
                 item = QTableWidgetItem()
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -435,12 +455,12 @@ class LineupTable(QTableWidget):
         cur = self.current()
         if cur is not None:
             return cur[2]
-        started = [s.inning for s in self.states if s.started]
+        started = [s.column for s in self.states if s.started]
         return max(started, default=1)
 
     def last_inning(self) -> int:
-        """Última entrada jugada o en juego (hasta ahí llega ▶)."""
-        started = [s.inning for s in self.states if s.started]
+        """Última columna jugada o en juego (hasta ahí llega ▶)."""
+        started = [s.column for s in self.states if s.started]
         return max([self.current_inning(), *started])
 
     def set_slim(self, slim: bool) -> None:
@@ -456,7 +476,7 @@ class LineupTable(QTableWidget):
 
     def _apply_slim(self) -> None:
         self.view_inning = min(max(self.view_inning, 1), self.last_inning())
-        for i in range(INNINGS):
+        for i in range(self.team.n_columns):
             self.setColumnHidden(FIRST_INNING_COL + i, self.slim and i + 1 != self.view_inning)
         self.setColumnHidden(COL_POS, self.slim)  # vista compacta: sin la columna Pos
         # Vista compacta: sin los botones de Game Stats (y Jugador sin su espacio).
@@ -471,10 +491,15 @@ class LineupTable(QTableWidget):
     def refresh(self) -> None:
         """Recalcula entradas, casillas y estadísticas a partir de las jugadas."""
         self.states = compute_innings(self.team)
+        if self._fix_continuations():
+            self.rebuild()  # cambió el número de columnas (vuelve a llamar a refresh)
+            if self.slim:
+                self._apply_slim()
+            return
         rows = self._rows()
         lines = []
         for row, (slot_idx, _, batter) in enumerate(rows):
-            for i in range(INNINGS):
+            for i in range(self.team.n_columns):
                 self._paint_cell(self.item(row, FIRST_INNING_COL + i), batter, slot_idx, i + 1)
             line = batter_line(batter, self.states, self.team)
             lines.append(line)
@@ -485,7 +510,7 @@ class LineupTable(QTableWidget):
         totals = team_totals(lines)
         for i, state in enumerate(self.states):
             self.item(totals_row, FIRST_INNING_COL + i).setText(str(state.runs) if state.started else "")
-            self.item(lob_row, FIRST_INNING_COL + i).setText(str(state.lob) if state.complete else "")
+            self.item(lob_row, FIRST_INNING_COL + i).setText(str(state.lob) if state.closes else "")
         for i, (_, attr) in enumerate(STATS):
             self.item(totals_row, FIRST_STAT_COL + i).setText(stat_text(totals, attr))
         self.item(lob_row, FIRST_STAT_COL).setText(
@@ -499,6 +524,35 @@ class LineupTable(QTableWidget):
             if self.slim:
                 self.view_inning = inning
                 self._apply_slim()
+
+    def _fix_continuations(self) -> bool:
+        """Vuelta al orden: si en una entrada batearon los 9 sin 3 outs, agrega
+        la columna donde sigue la entrada; quita las que quedaron vacías y ya
+        no hacen falta (p. ej. al corregir una jugada). True si cambió algo."""
+        changed = False
+        for column in unused_continuations(self.team, self.states):
+            self._move_current(column, -1)
+            self.team.remove_column(column)
+            changed = True
+        if changed:
+            self.states = compute_innings(self.team)
+        column = missing_continuation(self.states)
+        while column is not None:
+            self._move_current(column + 1, +1)
+            self.team.insert_column(column)
+            self.states = compute_innings(self.team)
+            changed = True
+            column = missing_continuation(self.states)
+        if changed:
+            self._plays_snapshot = self._snapshot_plays()
+            self._fit_width()
+        return changed
+
+    def _move_current(self, start: int, delta: int) -> None:
+        """La casilla activa sigue a su columna al agregar / quitar columnas."""
+        if self._current is not None and self._current[1] >= start:
+            batter, column = self._current
+            self._current = (batter, max(column + delta, 1))
 
     def _sync_inning_combos(self) -> None:
         """Entrada del cambio de cada sustituto (cambia sola al asignar un
@@ -589,7 +643,7 @@ class LineupTable(QTableWidget):
                 detail = (f"Corredor emergente por {hitter.name or f'Bateador {slot + 1}'} "
                           f"(entró en {BASE_NAMES[play.pinch_base]}) · {detail}")
         elif state == CELL_NEXT_INNING:
-            text = f"→ {inning + 1}ª"
+            text = f"→ {self.states[inning - 1].inning + 1}ª"
 
         is_current = self._is_current(batter, inning)
         if is_current:
@@ -606,7 +660,7 @@ class LineupTable(QTableWidget):
         enabled = state != CELL_INACTIVE
         item.setFlags(Qt.ItemFlag.ItemIsEnabled if enabled else Qt.ItemFlag.NoItemFlags)
         tips = {
-            CELL_NEXT_INNING: f"Se terminó la entrada; abre la entrada {inning + 1}",
+            CELL_NEXT_INNING: f"Se terminó la entrada; abre la entrada {self.states[inning - 1].inning + 1}",
             CELL_SKIPPED: "Se terminó la entrada antes de su turno",
             CELL_INACTIVE: "No estaba en el juego en esta entrada",
         }
@@ -619,7 +673,7 @@ class LineupTable(QTableWidget):
 
     def line(self) -> TeamLine:
         return TeamLine(
-            runs_by_inning=[s.runs if s.started else None for s in self.states],
+            runs_by_inning=runs_by_inning(self.states),
             runs=sum(s.runs for s in self.states),
             hits=sum(s.hits for s in self.states),
             lob=sum(s.lob for s in self.states),
@@ -686,7 +740,7 @@ class LineupTable(QTableWidget):
             return
         batter = rows[row][2]
         inning = col - FIRST_INNING_COL + 1
-        if 1 <= inning <= INNINGS and self.item(row, col).flags() & Qt.ItemFlag.ItemIsEnabled:
+        if 1 <= inning <= self.team.n_columns and self.item(row, col).flags() & Qt.ItemFlag.ItemIsEnabled:
             slot = rows[row][0]
             if pinch_run_play(self.team, batter, slot, inning) is not None:
                 # Corredor emergente: su corrido se captura en la jugada del bateador.
@@ -820,7 +874,7 @@ class LineupTable(QTableWidget):
         """Corredores emergentes: la base no pasa de donde llegó el bateador (sin
         embasarse no hay corredor) y la entrada del cambio del sustituto sigue
         a la jugada: entra en esa entrada al asignarlo y se quita al quitarlo."""
-        old = {id(b): plays for b, _, plays in self._plays_snapshot}
+        old = {id(b): plays for b, _, plays in self._plays_snapshot if b is not None}
         for slot in self.team.lineup:
             for batter in slot:
                 for inning, play in batter.plays.items():
@@ -847,7 +901,7 @@ class LineupTable(QTableWidget):
             (batter, batter.entered_inning,
              {i: play_to_dict(p) for i, p in batter.plays.items() if p.is_set})
             for batter in self.team.batters()
-        ]
+        ] + [(None, None, list(self.team.columns))]  # columnas (vuelta al orden)
 
     def can_undo(self) -> bool:
         return bool(self._undo)
@@ -870,12 +924,21 @@ class LineupTable(QTableWidget):
             self._restore(snapshot, current)
 
     def _restore(self, snapshot: list, current: tuple[Batter, int] | None) -> None:
-        saved = {id(b): (entered, plays) for b, entered, plays in snapshot}
+        saved = {id(b): (entered, plays) for b, entered, plays in snapshot if b is not None}
+        columns = next((c for b, _, c in snapshot if b is None), None)
+        columns_changed = columns is not None and columns != self.team.columns
+        if columns_changed:
+            self.team.columns = list(columns)
         for batter in self.team.batters():
             entered, plays = saved.get(id(batter), (batter.entered_inning, {}))
             batter.entered_inning = entered
             batter.plays = {i: play_from_dict(d) for i, d in plays.items()}
         self._plays_snapshot = self._snapshot_plays()
+        if columns_changed:
+            self.rebuild()
+            self._fit_width()
+            if self.slim:
+                self._apply_slim()
         if current is not None and self.slot_of(current[0]) is not None:
             self.set_current(*current)  # vuelve a la casilla donde se hizo el cambio
         else:
@@ -1151,8 +1214,9 @@ class LineupPanel(QWidget):
         self.count_bar.layout().invalidate()
         self.prev_inning_button.setEnabled(table.view_inning > 1)
         self.next_inning_button.setEnabled(table.view_inning < table.last_inning())
-        self.prev_inning_button.setToolTip(f"Entrada anterior (viendo la {table.view_inning}ª)")
-        self.next_inning_button.setToolTip(f"Entrada siguiente (viendo la {table.view_inning}ª)")
+        viewing = table.team.column_label(table.view_inning)
+        self.prev_inning_button.setToolTip(f"Entrada anterior (viendo la {viewing})")
+        self.next_inning_button.setToolTip(f"Entrada siguiente (viendo la {viewing})")
 
     def _refresh_bar(self) -> None:
         pos = self.table.selected_position()
@@ -1170,14 +1234,19 @@ class LineupPanel(QWidget):
         _, slot, inning = cur
         team, states = self.table.team, self.table.states
         if checked:
-            dp_slot = dp_batter_for(team, states, slot, inning)
-            if dp_slot is not None:
-                team.active_batter(dp_slot, inning).play(inning).dp_runner = slot
+            found = dp_batter_for(team, states, slot, inning)
+            if found is not None:
+                dp_slot, column = found
+                team.active_batter(dp_slot, column).play(column).dp_runner = slot
         else:
-            for s in range(LINEUP_SIZE):
-                play = team.active_batter(s, inning).plays.get(inning)
-                if play is not None and play.result == "DP" and play.dp_runner == slot:
-                    play.dp_runner = None
+            # El DP pudo ser en esta columna o, en una vuelta al orden, en la siguiente.
+            columns = [st.column for st in states[inning - 1:]
+                       if st.inning == states[inning - 1].inning]
+            for column in columns:
+                for s in range(LINEUP_SIZE):
+                    play = team.active_batter(s, column).plays.get(column)
+                    if play is not None and play.result == "DP" and play.dp_runner == slot:
+                        play.dp_runner = None
         self.table.play_changed()
 
     def _pinch_runner_options(self, batter: Batter, slot: int,

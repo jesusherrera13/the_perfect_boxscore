@@ -190,8 +190,8 @@ class Batter:
     name: str = ""
     position: str = ""
     # Entrada en la que entró al juego (solo sustitutos; None = sin capturar)
-    entered_inning: int | None = None
-    plays: dict[int, PlateAppearance] = field(default_factory=dict)
+    entered_inning: int | None = None  # columna del scorecard (ver TeamGame.columns)
+    plays: dict[int, PlateAppearance] = field(default_factory=dict)  # columna -> jugada
     photo: str = ""  # ruta de la foto de perfil (Game Stats, vista Juego); "" = sin foto
     player_id: int | None = None  # jugador en eljuegoperfecto.com (None = capturado a mano)
     # Foto que ya está en eljuegoperfecto.com: "jugador|ruta|fecha|tamaño" ("" = nunca se envió).
@@ -313,10 +313,70 @@ class TeamGame:
     lineup: list[list[Batter]] = field(
         default_factory=lambda: [[Batter()] for _ in range(LINEUP_SIZE)]
     )
+    # Columnas del scorecard: entrada de cada una (índice 0 = columna 1). Las
+    # jugadas (``Batter.plays``) y la entrada del cambio (``entered_inning``)
+    # se guardan por columna. Sin vuelta al orden, columna = entrada; si en una
+    # entrada batean los 9 sin 3 outs, la entrada sigue en otra columna (la
+    # "6 (2)"), con la misma entrada.
+    columns: list[int] = field(default_factory=lambda: list(range(1, INNINGS + 1)))
 
     def batters(self) -> list[Batter]:
         """Todos los bateadores (titulares y sustitutos) en orden."""
         return [b for slot in self.lineup for b in slot]
+
+    # ------------------------------------------------------------- columnas
+    @property
+    def n_columns(self) -> int:
+        return len(self.columns)
+
+    def inning_of(self, column: int) -> int:
+        """Entrada a la que pertenece la columna (fuera de rango: la misma)."""
+        if 1 <= column <= len(self.columns):
+            return self.columns[column - 1]
+        return column
+
+    def first_column(self, inning: int) -> int:
+        """Primera columna de la entrada (fuera de rango: la misma)."""
+        if inning in self.columns:
+            return self.columns.index(inning) + 1
+        return inning
+
+    def column_round(self, column: int) -> int:
+        """Vuelta al orden de la columna dentro de su entrada (1 = la primera)."""
+        inning = self.inning_of(column)
+        return sum(1 for c in self.columns[: column - 1] if c == inning) + 1
+
+    def column_label(self, column: int) -> str:
+        """Encabezado de la columna: '6', o '6 (2)' si la entrada continúa."""
+        inning, turn = self.inning_of(column), self.column_round(column)
+        return str(inning) if turn == 1 else f"{inning} ({turn})"
+
+    def is_continuation(self, column: int) -> bool:
+        return self.column_round(column) > 1
+
+    def _shift_columns(self, start: int, delta: int) -> None:
+        """Recorre ``delta`` las jugadas y entradas de cambio desde la columna
+        ``start`` (inclusive)."""
+        for b in self.batters():
+            b.plays = {(c + delta if c >= start else c): p for c, p in b.plays.items()}
+            if b.entered_inning is not None and b.entered_inning >= start:
+                b.entered_inning += delta
+
+    def insert_column(self, after: int) -> int:
+        """Agrega una columna de la misma entrada después de ``after`` (la
+        entrada continúa: el orden dio la vuelta). Devuelve la columna nueva."""
+        self._shift_columns(after + 1, +1)
+        self.columns.insert(after, self.columns[after - 1])
+        return after + 1
+
+    def remove_column(self, column: int) -> None:
+        """Quita una columna de continuación (sus jugadas se descartan)."""
+        if not self.is_continuation(column):
+            return
+        for b in self.batters():
+            b.plays.pop(column, None)
+        del self.columns[column - 1]
+        self._shift_columns(column + 1, -1)
 
     def active_batter(self, slot: int, inning: int) -> Batter:
         """Quién ocupa el turno en esa entrada: el último sustituto que ya entró.

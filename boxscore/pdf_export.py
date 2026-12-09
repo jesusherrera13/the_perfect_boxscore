@@ -45,6 +45,7 @@ from boxscore.scorecard import (
     cell_state,
     compute_innings,
     pinch_run_play,
+    runs_by_inning,
 )
 from boxscore.widgets.diamond import PRINT_COLORS, DiamondInfo, paint_diamond
 from boxscore.widgets.lineup_table import (
@@ -223,7 +224,7 @@ def _draw_line_score(painter: QPainter, origin: QPointF, teams: list[_Team]) -> 
         r = QRectF(x0, y, name_w, row_h)
         _cell_rect(painter, r)
         _text(painter, r.adjusted(5, 0, 0, 0), _name(t), 9, True, align=Qt.AlignmentFlag.AlignLeft)
-        runs = [s.runs if s.started else None for s in t.states]
+        runs = runs_by_inning(t.states)  # vuelta al orden: suma sus columnas
         values = ["-" if v is None else str(v) for v in runs] + [  # "-": entrada sin jugar
             str(sum(s.runs for s in t.states)), str(sum(s.hits for s in t.states)), str(t.team.errors),
         ]
@@ -246,7 +247,8 @@ def _draw_scorecard(painter: QPainter, area: QRectF, t: _Team, innings: bool = T
     max_row_h = ROW_H_SCORECARD if innings else ROW_H_SCOREBOARD
     row_h = min(max_row_h, (area.height() - header_h - 2 * summary_h) / max(len(rows), 1))
     stat_widths = [COL_RATE if attr == "avg" else COL_STAT for _, attr in STATS]
-    n_innings = INNINGS if innings else 0  # Scoreboard: sin casillas por entrada
+    # Scoreboard: sin casillas por entrada; Scorecard: una por columna ("6 (2)").
+    n_innings = t.team.n_columns if innings else 0
     cols = [COL_NUM, COL_NAME, COL_POS] + [COL_INNING] * n_innings + stat_widths
     if not innings or sum(cols) > area.width():
         # Scoreboard: sin las entradas la tabla queda angosta y se estira; el
@@ -262,7 +264,7 @@ def _draw_scorecard(painter: QPainter, area: QRectF, t: _Team, innings: bool = T
 
     first_inning, first_stat = 3, 3 + n_innings
     y = area.top()
-    headers = (["#", "Jugador", "Pos"] + [str(i) for i in range(1, n_innings + 1)]
+    headers = (["#", "Jugador", "Pos"] + [t.team.column_label(c) for c in range(1, n_innings + 1)]
                + [h for h, _ in STATS])
     for c, h in enumerate(headers):
         r = col_rect(c, y, header_h)
@@ -280,7 +282,8 @@ def _draw_scorecard(painter: QPainter, area: QRectF, t: _Team, innings: bool = T
             _text(painter, col_rect(0, y, row_h), str(slot_idx + 1), FONT_CELL, True)
         name = batter.name or (f"Bateador {slot_idx + 1}" if not is_sub else "Sustituto")
         if is_sub:
-            entered = f" (Ent. {batter.entered_inning})" if batter.entered_inning else ""
+            entered = (f" (Ent. {t.team.column_label(batter.entered_inning)})"
+                       if batter.entered_inning else "")
             name = f"{SUB_PREFIX} {name}{entered}"
         r = col_rect(1, y, row_h)
         _cell_rect(painter, r)
@@ -310,7 +313,7 @@ def _draw_scorecard(painter: QPainter, area: QRectF, t: _Team, innings: bool = T
             if caption == "Totales":
                 value = str(state.runs) if state.started else ""
             else:
-                value = str(state.lob) if state.complete else ""
+                value = str(state.lob) if state.closes else ""
             _text(painter, cell, value, FONT_CELL, True)
         if caption == "Totales":
             for i, (_, attr) in enumerate(STATS):
@@ -333,7 +336,7 @@ def _draw_play_cell(painter: QPainter, rect: QRectF, t: _Team, batter, slot: int
                          QBrush(SKIPPED, Qt.BrushStyle.BDiagPattern))
         return
     if state == CELL_NEXT_INNING:
-        _text(painter, rect, f"→ {inning + 1}ª", FONT_PLAY, True, NEXT_INNING)
+        _text(painter, rect, f"→ {t.states[inning - 1].inning + 1}ª", FONT_PLAY, True, NEXT_INNING)
         return
     if state not in (CELL_PLAYED, CELL_PINCH_RUN):
         return

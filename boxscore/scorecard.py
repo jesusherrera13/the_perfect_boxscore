@@ -13,6 +13,11 @@ Reglas:
   qué base entró. El bateador conserva PA/AB/H/RBI y los robos hasta esa base;
   el corredor se lleva lo que pasó después (R, SB, PK, LOB) sin turno al bat.
   La carrera de la entrada es la misma (una sola jugada).
+- Vuelta al orden: si en una entrada batean los 9 sin llegar a 3 outs, la
+  entrada sigue en otra columna (``TeamGame.columns``) con el mismo turno que la
+  abrió; outs y corredores en base pasan de una columna a la otra. Por eso las
+  casillas, ``InningState`` y las funciones de abajo van por columna (el
+  parámetro ``inning`` es la columna); ``InningState.inning`` es la entrada.
 """
 from __future__ import annotations
 
@@ -33,7 +38,7 @@ from boxscore.models import (
 
 @dataclass
 class InningState:
-    inning: int
+    inning: int                      # entrada (en una vuelta al orden, dos columnas la comparten)
     leadoff: int | None              # turno que abre la entrada (None = aún no se sabe)
     batted: list[int] = field(default_factory=list)  # turnos que batearon, en orden
     outs: int = 0
@@ -46,6 +51,23 @@ class InningState:
     started: bool = False            # hay al menos una jugada capturada
     # Corredores puestos out en un doble play: turno -> número de out (1-3).
     dp_outs: dict[int, int] = field(default_factory=dict)
+    column: int = 0                  # columna del scorecard (0 = la misma que la entrada)
+
+    def __post_init__(self) -> None:
+        if not self.column:
+            self.column = self.inning
+
+    @property
+    def full(self) -> bool:
+        """Batearon los 9 en la columna sin el 3er out: la entrada sigue en la
+        columna siguiente (vuelta al orden)."""
+        return (self.leadoff is not None and len(self.batted) == LINEUP_SIZE
+                and self.third_out_slot is None)
+
+    @property
+    def closes(self) -> bool:
+        """En esta columna se hizo el 3er out de la entrada."""
+        return self.third_out_slot is not None
 
     @property
     def next_leadoff(self) -> int | None:
@@ -65,34 +87,71 @@ def _slot_play(team: TeamGame, slot: int, inning: int) -> PlateAppearance | None
     return play if play is not None and play.is_set else None
 
 
+def _inning_states(states: list[InningState], column: int) -> list[InningState]:
+    """Columnas anteriores a ``column`` de la misma entrada (vuelta al orden)."""
+    inning = states[column - 1].inning
+    return [st for st in states[: column - 1] if st.inning == inning]
+
+
+def inning_sequence(team: TeamGame, states: list[InningState], slot: int,
+                    column: int) -> list[tuple[int, int, PlateAppearance]]:
+    """Jugadas de la entrada antes de que le tocara batear a ``slot`` en esa
+    columna, en orden: (columna, turno, jugada). Incluye las de las columnas
+    anteriores de la misma entrada (vuelta al orden)."""
+    seq = []
+    for st in _inning_states(states, column):
+        seq += [(st.column, s, _slot_play(team, s, st.column)) for s in st.batted]
+    leadoff = states[column - 1].leadoff
+    if leadoff is not None:
+        for k in range(LINEUP_SIZE):
+            s = (leadoff + k) % LINEUP_SIZE
+            if s == slot:
+                break
+            seq.append((column, s, _slot_play(team, s, column)))
+    return [(c, s, p) for c, s, p in seq if p is not None]
+
+
 def compute_innings(team: TeamGame) -> list[InningState]:
-    """Estado de cada entrada (índice 0 = 1ra entrada)."""
+    """Estado de cada columna del scorecard (índice 0 = columna 1). Sin vuelta
+    al orden hay una columna por entrada."""
     states: list[InningState] = []
     leadoff: int | None = 0
-    for inning in range(1, INNINGS + 1):
-        state = InningState(inning=inning, leadoff=leadoff)
+    for column in range(1, team.n_columns + 1):
+        inning = team.inning_of(column)
+        prev = states[-1] if states else None
+        earlier = [st for st in states if st.inning == inning]
+        if earlier:
+            # La entrada sigue: la abre otra vez el mismo turno, con los mismos outs.
+            state = InningState(inning=inning, leadoff=prev.leadoff if prev.full else None,
+                                column=column, outs=prev.outs)
+        else:
+            state = InningState(inning=inning, leadoff=leadoff, column=column)
         plays = [
-            b.plays[inning] for b in team.batters()
-            if inning in b.plays and b.plays[inning].is_set
+            b.plays[column] for b in team.batters()
+            if column in b.plays and b.plays[column].is_set
         ]
         state.started = bool(plays)
         for p in plays:
             p.dp_out = False  # se vuelve a marcar abajo, siguiendo el orden al bat
 
-        if leadoff is not None:
+        if state.leadoff is not None:
             for k in range(LINEUP_SIZE):
-                slot = (leadoff + k) % LINEUP_SIZE
+                slot = (state.leadoff + k) % LINEUP_SIZE
                 state._outs_before[slot] = state.outs
-                play = _slot_play(team, slot, inning)
+                play = _slot_play(team, slot, column)
                 if play is None:
                     state.next_to_bat = slot
                     break
-                if play.result == "DP" and play.dp_runner in state.batted:
-                    runner = _slot_play(team, play.dp_runner, inning)
+                if play.result == "DP" and play.dp_runner is not None:
+                    # El corredor: su última jugada de la entrada antes de este turno.
+                    owner = next((st for st in [state, *reversed(earlier)]
+                                  if play.dp_runner in st.batted), None)
+                    runner = (_slot_play(team, play.dp_runner, owner.column)
+                              if owner is not None else None)
                     if runner is not None and runner.on_base:
                         runner.dp_out = True
                         state.outs += 1  # el out del corredor (antes que el del bateador)
-                        state.dp_outs[play.dp_runner] = min(state.outs, 3)
+                        owner.dp_outs[play.dp_runner] = min(state.outs, 3)
                 state.batted.append(slot)
                 state.outs += play.outs
                 if state.outs >= 3:
@@ -101,15 +160,48 @@ def compute_innings(team: TeamGame) -> list[InningState]:
                     state.third_out_slot = slot
                     break
             if state.complete:
+                for st in earlier:
+                    st.complete = True  # la entrada cerró en esta columna
                 state.lob = sum(
-                    p.on_base for p in
-                    (_slot_play(team, s, inning) for s in state.batted) if p
+                    p.on_base for st in [*earlier, state] for s in st.batted
+                    if (p := _slot_play(team, s, st.column)) is not None
                 )
         state.runs = sum(p.scored for p in plays)
         state.hits = sum(p.is_hit for p in plays)
         states.append(state)
         leadoff = state.next_leadoff
     return states
+
+
+def runs_by_inning(states: list[InningState]) -> list[int | None]:
+    """Carreras por entrada (suma sus columnas); None = la entrada no empezó."""
+    runs: list[int | None] = [None] * INNINGS
+    for st in states:
+        if st.started and 1 <= st.inning <= INNINGS:
+            runs[st.inning - 1] = (runs[st.inning - 1] or 0) + st.runs
+    return runs
+
+
+def missing_continuation(states: list[InningState]) -> int | None:
+    """Columna en la que batearon los 9 sin 3 outs y que no tiene después
+    otra columna de la misma entrada (hay que agregarla)."""
+    for i, st in enumerate(states):
+        if st.full and not st.complete and (
+                i + 1 == len(states) or states[i + 1].inning != st.inning):
+            return st.column
+    return None
+
+
+def unused_continuations(team: TeamGame, states: list[InningState]) -> list[int]:
+    """Columnas de continuación sin jugadas que ya no hacen falta (la columna
+    anterior no se llenó), de la última a la primera."""
+    unused = []
+    for st in states:
+        if not team.is_continuation(st.column) or st.started:
+            continue
+        if not states[st.column - 2].full or states[st.column - 2].complete:
+            unused.append(st.column)
+    return sorted(unused, reverse=True)
 
 
 # ------------------------------------------------------------------ casillas
@@ -141,43 +233,58 @@ def cell_state(team: TeamGame, states: list[InningState], batter: Batter, slot: 
         return CELL_PLAYED
     state = states[inning - 1]
     if state.complete and slot not in state.batted:
-        if slot == state.next_leadoff and inning < INNINGS:
+        if slot == state.next_leadoff and state.inning < INNINGS:
             return CELL_NEXT_INNING
         return CELL_SKIPPED
     return CELL_EMPTY
 
 
 # --------------------------------------------------------------- navegación
+def _next_inning_column(states: list[InningState], column: int) -> int | None:
+    """Primera columna de la entrada siguiente."""
+    inning = states[column - 1].inning
+    return next((st.column for st in states[column:] if st.inning != inning), None)
+
+
 def next_cell(states: list[InningState], slot: int, inning: int) -> tuple[int, int] | None:
-    """Casilla del siguiente bateador (botón Siguiente)."""
+    """Casilla del siguiente bateador (botón Siguiente). ``inning`` es la columna."""
     state = states[inning - 1]
+    if state.full and slot == state.batted[-1]:
+        # Vuelta al orden: sigue el que abrió la entrada, en la columna siguiente.
+        if inning < len(states) and states[inning].inning == state.inning \
+                and states[inning].leadoff is not None:
+            return states[inning].leadoff, inning + 1
+        return None
     if state.complete and (slot == state.third_out_slot or slot not in state.batted):
-        if inning < INNINGS and state.next_leadoff is not None:
-            return state.next_leadoff, inning + 1
+        column = _next_inning_column(states, inning)
+        if column is not None and state.next_leadoff is not None:
+            return state.next_leadoff, column
         return None
     return (slot + 1) % LINEUP_SIZE, inning
 
 
 def pending_cell(states: list[InningState]) -> tuple[int, int] | None:
-    """(turno, entrada) del siguiente bateador por capturar, donde va el juego.
+    """(turno, columna) del siguiente bateador por capturar, donde va el juego.
 
     None si el juego terminó (9 entradas cerradas) o no se puede determinar.
     """
     for state in states:
-        if state.complete:
+        if state.complete or state.full:  # full: sigue en la columna siguiente
             continue
         if state.leadoff is None or state.next_to_bat is None:
             return None
-        return state.next_to_bat, state.inning
+        return state.next_to_bat, state.column
     return None
 
 
 def previous_cell(states: list[InningState], slot: int, inning: int) -> tuple[int, int] | None:
-    """Casilla del bateador anterior (botón Anterior)."""
+    """Casilla del bateador anterior (botón Anterior). ``inning`` es la columna."""
     state = states[inning - 1]
     if slot == state.leadoff:
         if inning > 1:
             prev = states[inning - 2]
+            if prev.inning == state.inning:  # vuelta al orden: el último de la columna anterior
+                return (prev.batted[-1], inning - 1) if prev.batted else None
             if prev.third_out_slot is not None:
                 return prev.third_out_slot, inning - 1
         return None
@@ -195,12 +302,22 @@ class Situation:
     bases: frozenset[int]    # bases ocupadas (1, 2, 3)
 
 
+def _open_state(states: list[InningState]) -> InningState | None:
+    """Columna en juego: la primera de una entrada sin cerrar (si ya batearon
+    los 9, la de la vuelta al orden). None si ya cerró las 9."""
+    for i, state in enumerate(states):
+        if state.complete:
+            continue
+        if state.full and i + 1 < len(states) and states[i + 1].inning == state.inning:
+            continue
+        return state
+    return None
+
+
 def _open_inning(states: list[InningState]) -> int:
     """Primera entrada sin cerrar (INNINGS + 1 si ya cerró las 9)."""
-    for state in states:
-        if not state.complete:
-            return state.inning
-    return INNINGS + 1
+    state = _open_state(states)
+    return state.inning if state is not None else INNINGS + 1
 
 
 def batting_turn(away_states: list[InningState],
@@ -230,27 +347,21 @@ def game_situation(away: TeamGame, away_states: list[InningState],
         return None
     key, inning = turn
     team, states = (away, away_states) if key == "away" else (home, home_states)
-    state = states[inning - 1]
+    state = _open_state(states)
     bases: frozenset[int] = frozenset()
     if state.next_to_bat is not None:
-        bases = frozenset(runners_on_base(team, states, state.next_to_bat, inning))
+        bases = frozenset(runners_on_base(team, states, state.next_to_bat, state.column))
     return Situation(key, inning, state.outs, bases)
 
 
 # ------------------------------------------------------------ base por bolas
 def runners_on_base(team: TeamGame, states: list[InningState], slot: int,
                     inning: int) -> dict[int, PlateAppearance]:
-    """Corredores en base (base -> jugada) cuando le toca batear a ``slot``."""
-    leadoff = states[inning - 1].leadoff
+    """Corredores en base (base -> jugada) cuando le toca batear a ``slot``
+    (con los que siguen en base de la columna anterior en una vuelta al orden)."""
     runners: dict[int, PlateAppearance] = {}
-    if leadoff is None:
-        return runners
-    for k in range(LINEUP_SIZE):
-        s = (leadoff + k) % LINEUP_SIZE
-        if s == slot:
-            break
-        play = _slot_play(team, s, inning)
-        if play is not None and play.on_base:
+    for _, _, play in inning_sequence(team, states, slot, inning):
+        if play.on_base:
             runners[play.reached] = play
     return runners
 
@@ -259,22 +370,15 @@ def dp_candidates(team: TeamGame, states: list[InningState], slot: int,
                   inning: int) -> dict[int, int]:
     """Corredores que pudieron ser el otro out del doble play de ``slot``:
     turno -> base en que estaba (los que seguían en base al llegar al bat)."""
-    leadoff = states[inning - 1].leadoff
     own = _slot_play(team, slot, inning)
     mine = own.dp_runner if own is not None and own.result == "DP" else None
     found: dict[int, int] = {}
-    if leadoff is None:
-        return found
-    for k in range(LINEUP_SIZE):
-        s = (leadoff + k) % LINEUP_SIZE
-        if s == slot:
-            break
-        play = _slot_play(team, s, inning)
-        if play is None:
-            continue
+    for _, s, play in inning_sequence(team, states, slot, inning):
         # Si este mismo DP ya lo marcó out, sigue siendo candidato.
         if play.on_base or (s == mine and play.dp_out):
             found[s] = play.reached
+        else:
+            found.pop(s, None)  # su turno anterior (vuelta al orden) ya no cuenta
     return found
 
 
@@ -282,23 +386,31 @@ def last_played_cell(states: list[InningState]) -> tuple[int, int] | None:
     """(turno, entrada) de la última jugada capturada en el orden del juego."""
     for state in reversed(states):
         if state.batted:
-            return state.batted[-1], state.inning
+            return state.batted[-1], state.column
     return None
 
 
 def dp_batter_for(team: TeamGame, states: list[InningState], runner_slot: int,
-                  inning: int) -> int | None:
-    """Turno del bateador que bateó el DP en el que ``runner_slot`` pudo ser
-    el otro out (el primero de la entrada que no tenga ya a otro corredor)."""
+                  inning: int) -> tuple[int, int] | None:
+    """(turno, columna) del bateador que bateó el DP en el que ``runner_slot``
+    pudo ser el otro out (el primero de la entrada que no tenga ya a otro
+    corredor; en una vuelta al orden, también en la columna siguiente)."""
     state = states[inning - 1]
     if state.leadoff is None or runner_slot not in state.batted:
         return None
-    for s in state.batted[state.batted.index(runner_slot) + 1:]:
-        play = _slot_play(team, s, inning)
+    after = [(inning, s) for s in state.batted[state.batted.index(runner_slot) + 1:]]
+    for st in states[inning:]:
+        if st.inning != state.inning:
+            break
+        after += [(st.column, s) for s in st.batted]
+    for column, s in after:
+        if s == runner_slot:
+            break  # volvió a batear: ya no era corredor
+        play = _slot_play(team, s, column)
         if (play is not None and play.result == "DP"
                 and play.dp_runner in (None, runner_slot)
-                and runner_slot in dp_candidates(team, states, s, inning)):
-            return s
+                and runner_slot in dp_candidates(team, states, s, column)):
+            return s, column
     return None
 
 

@@ -78,12 +78,29 @@ def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
             where[line.row] = (order - 1, index)
         placed.append((batter, line.plays))
 
+    # Vuelta al orden: el que bateó dos veces en la entrada ocupa dos columnas.
+    rounds: dict[int, int] = {}
+    for _, plays in placed:
+        per_inning: dict[int, int] = {}
+        for info in plays:
+            if info.result in KNOWN_RESULTS and 1 <= info.inning <= INNINGS:
+                per_inning[info.inning] = per_inning.get(info.inning, 0) + 1
+        for inning, n in per_inning.items():
+            rounds[inning] = max(rounds.get(inning, 1), n)
+    team.columns = [i for i in range(1, INNINGS + 1) for _ in range(rounds.get(i, 1))]
+    for batter, _ in placed:
+        if batter.entered_inning is not None:
+            batter.entered_inning = team.first_column(batter.entered_inning)
+
     for batter, plays in placed:
         slot_idx = next(i for i, s in enumerate(team.lineup) if any(b is batter for b in s))
+        seen: dict[int, int] = {}  # entrada -> turnos ya puestos
         for info in plays:
-            # El scorecard guarda un turno por entrada (el primero si bateó dos veces).
-            if info.result not in KNOWN_RESULTS or info.inning in batter.plays:
+            if info.result not in KNOWN_RESULTS or not 1 <= info.inning <= INNINGS:
                 continue
+            turn = seen.get(info.inning, 0)
+            seen[info.inning] = turn + 1
+            column = team.first_column(info.inning) + turn
             picked_off = info.out_on_base and info.out_type == "PK"
             play = PlateAppearance(
                 result=info.result, notation=notation_from_server(info.result, info.notation),
@@ -100,7 +117,7 @@ def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
             if runner is not None and runner[0] == slot_idx and runner[1] > 0:
                 play.pinch_runner, play.pinch_base = runner[1], info.runner_base
                 play.fix_pinch_runner()
-            batter.plays[info.inning] = play
+            batter.plays[column] = play
     return team
 
 
@@ -132,13 +149,27 @@ def _placeholder(batter: Batter, slot: int, sub: int) -> str:
     return f"Bateador {slot + 1}" if sub == 0 else f"Cambio {slot + 1}-{sub}"
 
 
-def _entered_inning(batter: Batter) -> int | None:
+def _entered_inning(team: TeamGame, batter: Batter) -> int | None:
     """Entrada del cambio; si no se indicó y ya tiene jugadas, la de la primera
-    (el servidor la pide para un sustituto con turnos)."""
+    (el servidor la pide para un sustituto con turnos). En la app se guarda
+    por columna; al servidor va la entrada."""
     if batter.entered_inning is not None:
-        return batter.entered_inning
-    innings = [i for i, p in batter.plays.items() if p.is_set]
-    return min(innings) if innings else None
+        return team.inning_of(batter.entered_inning)
+    columns = [i for i, p in batter.plays.items() if p.is_set]
+    return team.inning_of(min(columns)) if columns else None
+
+
+def _dp_runner_play(team: TeamGame, states: list, runner_slot: int,
+                    column: int) -> PlateAppearance | None:
+    """Jugada del corredor que fue el otro out del DP de esa columna (en una
+    vuelta al orden puede venir de la columna anterior)."""
+    inning = team.inning_of(column)
+    for st in reversed(states[:column]):
+        if st.inning != inning:
+            break
+        if runner_slot in st.batted:
+            return team.active_batter(runner_slot, st.column).plays.get(st.column)
+    return None
 
 
 def team_batting(team: TeamGame, team_id: int) -> list[dict]:
@@ -149,8 +180,9 @@ def team_batting(team: TeamGame, team_id: int) -> list[dict]:
     lines = []
     for slot_idx, sub_idx, batter in rows:
         appearances = []
-        for inning, play in sorted(batter.plays.items()):
-            if not play.is_set or inning > INNINGS:
+        for column, play in sorted(batter.plays.items()):
+            inning = team.inning_of(column)  # vuelta al orden: dos columnas, misma entrada
+            if not play.is_set or column > team.n_columns:
                 continue
             out_type = ("PK" if play.picked_off else "PC" if play.tag_out_notation else None) \
                 if play.out_on_base else None
@@ -173,8 +205,10 @@ def team_batting(team: TeamGame, team_id: int) -> list[dict]:
             }
             if play.result == "DP" and play.dp_runner is not None \
                     and 0 <= play.dp_runner < len(team.lineup):
-                runner = team.active_batter(play.dp_runner, inning)
-                runner_play = runner.plays.get(inning)
+                runner_play = _dp_runner_play(team, states, play.dp_runner, column)
+                runner = next((b for b in team.lineup[play.dp_runner]
+                               if any(p is runner_play for p in b.plays.values())),
+                              team.active_batter(play.dp_runner, column))
                 pinch = team.pinch_runner_of(play.dp_runner, runner_play) if runner_play else None
                 appearance["dp_runner_order"] = row_of.get(id(pinch or runner))
             pinch = team.pinch_runner_of(slot_idx, play)
@@ -189,7 +223,7 @@ def team_batting(team: TeamGame, team_id: int) -> list[dict]:
             else _placeholder(batter, slot_idx, sub_idx),
             "position": batter.position if batter.position in SERVER_POSITIONS else None,
             "is_substitute": sub_idx > 0,
-            "entered_inning": _entered_inning(batter) if sub_idx > 0 else None,
+            "entered_inning": _entered_inning(team, batter) if sub_idx > 0 else None,
             "lob": batter_line(batter, states, team).lob,
             "plate_appearances": appearances,
         }

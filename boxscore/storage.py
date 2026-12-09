@@ -13,7 +13,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from boxscore.models import Batter, PlateAppearance, TeamGame
+from boxscore.models import INNINGS, Batter, PlateAppearance, TeamGame
 
 FORMAT_VERSION = 1
 APP_DIR_NAME = "PerfectBoxscore"
@@ -159,6 +159,8 @@ def team_to_dict(team: TeamGame) -> dict:
         "errors": team.errors,
         "color": team.color,
         "team_id": team.team_id,
+        # Entrada de cada columna del scorecard (más de 9 si el orden dio la vuelta).
+        "columns": list(team.columns),
         "lineup": [[batter_to_dict(b) for b in slot] for slot in team.lineup],
     }
 
@@ -168,11 +170,26 @@ def team_from_dict(data: dict, default_name: str) -> TeamGame:
     team = TeamGame(name=str(data.get("name", default_name)), errors=int(data.get("errors", 0)),
                     color=str(data.get("color", "")), team_id=_opt_int(data.get("team_id")))
     lineup = [[batter_from_dict(b) for b in slot] for slot in data.get("lineup", [])]
+    columns = _columns_from(data.get("columns"))
+    if columns is not None:
+        team.columns = columns
     # Cada turno necesita al menos su titular.
     for i, slot in enumerate(lineup[: len(team.lineup)]):
         if slot:
             team.lineup[i] = slot
     return team
+
+
+def _columns_from(value) -> list[int] | None:
+    """Columnas guardadas si son válidas (las entradas 1..9 en orden, cada una
+    una o más veces); None = las de omisión (partidos de antes: una por entrada)."""
+    try:
+        columns = [int(c) for c in value]
+    except (TypeError, ValueError):
+        return None
+    if sorted(set(columns)) != list(range(1, INNINGS + 1)) or columns != sorted(columns):
+        return None
+    return columns
 
 
 # ------------------------------------------------------------------ partido
