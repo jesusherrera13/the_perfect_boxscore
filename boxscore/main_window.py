@@ -46,7 +46,8 @@ from boxscore.widgets.lineup_table import LineupPanel
 from boxscore.widgets.login_dialog import LoginDialog
 from boxscore.widgets.pdf_preview import PdfPreviewWindow
 from boxscore.widgets.scoreboard_window import ScoreboardWindow
-from boxscore.widgets.scorecard_window import ScorecardWindow
+from boxscore.widgets.pitching_table import PitchingPanel
+from boxscore.widgets.scorecard_window import PITCHING_VIEW, ScorecardWindow
 
 AWAY_TAB, HOME_TAB = 0, 1
 
@@ -147,6 +148,8 @@ class MainWindow(QMainWindow):
         self.editor_stack = QStackedWidget(objectName="editorStack")
         self.tabs.currentChanged.connect(self.editor_stack.setCurrentIndex)
         self.tabs.currentChanged.connect(lambda *_: QTimer.singleShot(0, self._align_editor))
+        # Lanzadores: no hay jugada que capturar (se oculta la captura).
+        self.scorecard.view_changed.connect(lambda *_: self._refresh_editor_visibility())
         self.header: LineScoreHeader | None = None
         self.compact = False
         central = QWidget()
@@ -229,8 +232,14 @@ class MainWindow(QMainWindow):
         self.home_table = self.home_panel.table
         for table in (self.away_table, self.home_table):  # al moverse, se realinea la captura
             table.installEventFilter(self)
+        # Lanzadores de cada equipo: lo que recibieron sale de los turnos del contrario.
+        self.away_pitching = PitchingPanel(self.away, self.home)
+        self.home_pitching = PitchingPanel(self.home, self.away)
+        self.home_table.stats_changed.connect(self.away_pitching.refresh_stats)
+        self.away_table.stats_changed.connect(self.home_pitching.refresh_stats)
         self._apply_rosters()
-        self.scorecard.set_panels(self.away_panel, self.home_panel)
+        self.scorecard.set_panels(self.away_panel, self.home_panel,
+                                  self.away_pitching, self.home_pitching)
         while self.editor_stack.count():
             old = self.editor_stack.widget(0)
             self.editor_stack.removeWidget(old)
@@ -276,6 +285,8 @@ class MainWindow(QMainWindow):
                     signal.connect(self._schedule_save)
             self.header.team_name_changed.connect(self._schedule_save)
             self.header.errors_changed.connect(self._schedule_save)
+            for pitching in (self.away_pitching, self.home_pitching):
+                pitching.data_changed.connect(self._schedule_save)
             self.header.team_color_changed.connect(self._schedule_save)
         for table in (self.away_table, self.home_table):
             table.stats_changed.connect(self._schedule_sync)
@@ -286,6 +297,8 @@ class MainWindow(QMainWindow):
         self._show_season()
         self.header.team_name_changed.connect(self._schedule_sync)
         self.header.errors_changed.connect(self._schedule_sync)
+        for pitching in (self.away_pitching, self.home_pitching):
+            pitching.data_changed.connect(self._schedule_sync)
 
     # ------------------------------------------------- eljuegoperfecto.com
     def _update_title(self) -> None:
@@ -440,6 +453,10 @@ class MainWindow(QMainWindow):
             players = self.rosters.players(team.team_id, team.name)
             if players != table.roster:
                 table.set_roster(players)
+        for team, pitching in ((self.away, getattr(self, "away_pitching", None)),
+                               (self.home, getattr(self, "home_pitching", None))):
+            if pitching is not None:
+                pitching.set_roster(self.rosters.players(team.team_id, team.name))
 
     # ------------------------------------------------------------ nuevo juego
     def _confirm_new_game(self) -> None:
@@ -839,9 +856,9 @@ class MainWindow(QMainWindow):
             for i, panel in enumerate(panels):
                 self.editor_stack.insertWidget(i, panel.editor)
             self.editor_stack.setCurrentIndex(self.tabs.currentIndex())
-        self.editor_stack.setVisible(not compact)
         changed = compact != self.compact
         self.compact = compact
+        self._refresh_editor_visibility()
         if changed and self.isVisible():
             if compact:
                 self._full_size = self.size()
@@ -864,6 +881,10 @@ class MainWindow(QMainWindow):
     def _restore_full_size(self) -> None:
         if not self.compact and getattr(self, "_full_size", None) is not None:
             self.resize(self._full_size)
+
+    def _refresh_editor_visibility(self) -> None:
+        """La captura de la jugada solo se ve en la vista completa de Bateadores."""
+        self.editor_stack.setVisible(not self.compact and self.scorecard.view != PITCHING_VIEW)
 
     def _refresh_header(self, *_) -> None:
         """R/H/E de cada equipo, entrada, bases y cuenta en el recuadro de datos."""

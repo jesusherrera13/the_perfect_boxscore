@@ -188,16 +188,40 @@ class BattingLine:
 
 
 @dataclass
+class PitchingInfo:
+    """Lanzador del equipo en el servidor (game_pitching_lines), en orden: el
+    abridor primero. Lo que recibió se recalcula en la app del scorecard."""
+
+    player_id: int | None
+    name: str
+    entered_inning: int | None = None
+    entered_outs: int = 0
+    er: int | None = None
+    pitches: int = 0
+    balks: int = 0
+
+    @classmethod
+    def from_dict(cls, d: dict) -> PitchingInfo:
+        def opt(key):
+            return None if d.get(key) is None else int(d[key])
+        return cls(opt("player_id"), str(d.get("name") or ""), opt("entered_inning"),
+                   int(d.get("entered_outs") or 0), opt("er"),
+                   int(d.get("pitches") or 0), int(d.get("balks") or 0))
+
+
+@dataclass
 class GameSide:
     team: TeamInfo
     roster: list[RosterPlayer]
     batting: list[BattingLine]
+    pitching: list[PitchingInfo] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, d: dict) -> GameSide:
         return cls(TeamInfo.from_dict(d["team"]),
                    [RosterPlayer.from_dict(p) for p in d.get("roster", [])],
-                   [BattingLine.from_dict(b) for b in d.get("batting", [])])
+                   [BattingLine.from_dict(b) for b in d.get("batting", [])],
+                   [PitchingInfo.from_dict(p) for p in d.get("pitching") or []])
 
 
 @dataclass

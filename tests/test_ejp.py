@@ -737,3 +737,39 @@ def test_game_stats_cannot_be_maximized(app):
     window.toggle_controls()
     assert window.minimumSize() == window.maximumSize() == window.size()
     window.close()
+
+
+def test_pitching_is_sent_and_loaded_back():
+    from boxscore.models import Pitcher
+    away, home = _sync_team(), TeamGame(name="Tomateros", team_id=20)
+    # Sin lanzadores capturados no va la llave: el sitio conserva los suyos.
+    assert "pitching" not in scorecard_payload(away, home)
+
+    home.pitchers = [Pitcher(name="Yobi Mora", player_id=7, er=0, pitches=40),
+                     Pitcher(entered_inning=2, entered_outs=1, balks=1)]
+    payload = scorecard_payload(away, home)
+    starter, reliever = payload["pitching"]
+    assert (starter["team_id"], starter["player_id"], starter["placeholder"]) == (20, 7, None)
+    assert starter["entered_inning"] is None and starter["entered_outs"] is None
+    assert (starter["er"], starter["pitches"]) == (0, 40)
+    assert (reliever["player_id"], reliever["placeholder"]) == (None, "Relevista 1")
+    assert (reliever["entered_inning"], reliever["entered_outs"], reliever["balks"]) == (2, 1, 1)
+    # Lo que recibieron sale de los turnos de los Venados
+    total_outs = starter["outs"] + reliever["outs"]
+    assert total_outs > 0  # (el ejemplo no sigue el orden en todas sus entradas)
+    assert {"outs", "h", "singles", "doubles", "triples", "hr", "r", "so", "bb", "hbp"} <= set(starter)
+
+    # Al cargar el partido del sitio vuelven: el provisional sin nombre
+    served = [{"player_id": 7, "name": "Yobi Mora", "entered_inning": None, "entered_outs": None,
+               "er": 0, "pitches": 40, "balks": 0},
+              {"player_id": None, "name": "Relevista 1", "entered_inning": 2, "entered_outs": 1,
+               "er": None, "pitches": 0, "balks": 1}]
+    data = dict(GAME_JSON, home=dict(GAME_JSON["home"], pitching=served))
+    team = game_team(GameDetail.from_dict(data).home)
+    assert [(p.name, p.player_id, p.entered_inning, p.entered_outs) for p in team.pitchers] == [
+        ("Yobi Mora", 7, None, 0), ("", None, 2, 1)]
+    assert team.pitchers[1].balks == 1 and team.pitchers[0].er == 0
+    # Mismo cuerpo al volver a enviar (no hay envíos de más tras cargar)
+    assert scorecard_payload(away, team)["pitching"] == payload["pitching"]
+    # Sin lanzadores en el sitio: el abridor en blanco
+    assert len(game_team(GameDetail.from_dict(GAME_JSON).home).pitchers) == 1

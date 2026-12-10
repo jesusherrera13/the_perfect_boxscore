@@ -13,7 +13,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from boxscore.models import INNINGS, Batter, PlateAppearance, TeamGame
+from boxscore.models import INNINGS, Batter, PlateAppearance, Pitcher, TeamGame
 
 FORMAT_VERSION = 1
 APP_DIR_NAME = "PerfectBoxscore"
@@ -153,6 +153,30 @@ def batter_from_dict(data: dict) -> Batter:
     )
 
 
+def pitcher_to_dict(pitcher: Pitcher) -> dict:
+    return {
+        "name": pitcher.name,
+        "player_id": pitcher.player_id,
+        "entered_inning": pitcher.entered_inning,
+        "entered_outs": pitcher.entered_outs,
+        "er": pitcher.er,
+        "pitches": pitcher.pitches,
+        "balks": pitcher.balks,
+    }
+
+
+def pitcher_from_dict(data: dict) -> Pitcher:
+    return Pitcher(
+        name=str(data.get("name", "")),
+        player_id=_opt_int(data.get("player_id")),
+        entered_inning=_opt_int(data.get("entered_inning")),
+        entered_outs=min(max(int(data.get("entered_outs") or 0), 0), 2),
+        er=_opt_int(data.get("er")),
+        pitches=int(data.get("pitches") or 0),
+        balks=int(data.get("balks") or 0),
+    )
+
+
 def team_to_dict(team: TeamGame) -> dict:
     return {
         "name": team.name,
@@ -162,6 +186,8 @@ def team_to_dict(team: TeamGame) -> dict:
         # Entrada de cada columna del scorecard (más de 9 si el orden dio la vuelta).
         "columns": list(team.columns),
         "lineup": [[batter_to_dict(b) for b in slot] for slot in team.lineup],
+        # Abridor y relevistas (lo que recibieron se calcula del scorecard).
+        "pitchers": [pitcher_to_dict(p) for p in team.pitchers],
     }
 
 
@@ -173,6 +199,10 @@ def team_from_dict(data: dict, default_name: str) -> TeamGame:
     columns = _columns_from(data.get("columns"))
     if columns is not None:
         team.columns = columns
+    # Partidos de antes de los lanzadores: solo el abridor, en blanco.
+    pitchers = [pitcher_from_dict(p) for p in data.get("pitchers") or []]
+    if pitchers:
+        team.pitchers = pitchers
     # Cada turno necesita al menos su titular.
     for i, slot in enumerate(lineup[: len(team.lineup)]):
         if slot:

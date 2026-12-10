@@ -17,10 +17,11 @@ from boxscore.models import (
     OTHER,
     OUTS,
     Batter,
+    Pitcher,
     PlateAppearance,
     TeamGame,
 )
-from boxscore.scorecard import batter_line, compute_innings
+from boxscore.scorecard import batter_line, compute_innings, pitching_lines
 from boxscore.widgets.uppercase import cap_name
 
 KNOWN_RESULTS = set(HITS) | set(ON_BASE) | set(OUTS) | set(OTHER)
@@ -32,6 +33,8 @@ NOTATION_PREFIX = {"FO": "F", "LO": "L", "SF": "SF", "FC": "FC", "ROE": "E", "SH
 # Nombres provisionales que pone el sistema a un renglón sin jugador: en la app
 # el turno queda sin nombre (se ve "Bateador N" en gris).
 AUTO_PLACEHOLDER = re.compile(r"(Bateador|Cambio) \d+(-\d+)?")
+# Lo mismo para los lanzadores sin jugador (la app muestra "Relevista N (provisional)").
+AUTO_PITCHER = re.compile(r"Abridor|Relevista \d+")
 # Posiciones que acepta el servidor (BoxscoreController::POSITIONS).
 SERVER_POSITIONS = {"P", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH", "PH", "PR"}
 
@@ -118,6 +121,16 @@ def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
                 play.pinch_runner, play.pinch_base = runner[1], info.runner_base
                 play.fix_pinch_runner()
             batter.plays[column] = play
+
+    pitchers = [Pitcher(name="" if p.player_id is None and AUTO_PITCHER.fullmatch(p.name.strip())
+                        else p.name,
+                        player_id=p.player_id,
+                        entered_inning=p.entered_inning if index else None,
+                        entered_outs=min(max(p.entered_outs, 0), 2) if index else 0,
+                        er=p.er, pitches=p.pitches, balks=p.balks)
+                for index, p in enumerate(side.pitching)]
+    if pitchers:
+        team.pitchers = pitchers
     return team
 
 
@@ -231,6 +244,37 @@ def team_batting(team: TeamGame, team_id: int) -> list[dict]:
     return lines
 
 
+def _blank_pitcher(p: Pitcher) -> bool:
+    return (not p.name.strip() and p.player_id is None and p.er is None
+            and not p.pitches and not p.balks)
+
+
+def team_pitching(team: TeamGame, opponent: TeamGame, team_id: int) -> list[dict]:
+    """Lanzadores del equipo en el formato del servidor (abridor primero). Lo
+    que recibieron sale de los turnos de ``opponent``; sin nada capturado, []."""
+    if all(_blank_pitcher(p) for p in team.pitchers):
+        return []
+    lines = pitching_lines(team.pitchers, opponent)
+    rows = []
+    for index, (pitcher, line) in enumerate(zip(team.pitchers, lines)):
+        name = cap_name(pitcher.name).strip()
+        rows.append({
+            "team_id": team_id,
+            "player_id": pitcher.player_id,
+            "placeholder": None if pitcher.player_id is not None
+            else (name or ("Abridor" if index == 0 else f"Relevista {index}"))[:PLACEHOLDER_MAX],
+            "entered_inning": (pitcher.entered_inning or 1) if index else None,
+            "entered_outs": pitcher.entered_outs if index else None,
+            "outs": line.outs, "h": line.h, "singles": line.singles, "doubles": line.doubles,
+            "triples": line.triples, "hr": line.hr, "r": line.r, "so": line.k,
+            "bb": line.bb, "hbp": line.hbp,
+            "er": pitcher.er,
+            "pitches": pitcher.pitches,
+            "balks": pitcher.balks,
+        })
+    return rows
+
+
 def lineup_problems(*teams: TeamGame) -> list[str]:
     """Lo que el servidor rechazaría del lineup: el mismo jugador del roster en
     dos renglones del equipo (todo el envío se rechaza)."""
@@ -247,6 +291,13 @@ def lineup_problems(*teams: TeamGame) -> list[str]:
                 turns = " y ".join(str(s) for s in slots)
                 problems.append(f"{names[player_id]} está {len(slots)} veces en el lineup de "
                                 f"{team.name} (turnos {turns}).")
+        pitchers: dict[int, int] = {}
+        for p in team.pitchers:
+            if p.player_id is not None:
+                pitchers[p.player_id] = pitchers.get(p.player_id, 0) + 1
+                if pitchers[p.player_id] == 2:
+                    who = cap_name(p.name).strip() or "Un lanzador"
+                    problems.append(f"{who} está más de una vez entre los lanzadores de {team.name}.")
     return problems
 
 
@@ -266,4 +317,9 @@ def scorecard_payload(away: TeamGame, home: TeamGame) -> dict:
         payload[f"{key}_errors"] = team.errors
         payload[f"{key}_lob"] = sum(st.lob for st in states)
     payload["batting"] = team_batting(away, away.team_id) + team_batting(home, home.team_id)
+    # Lanzadores: el servidor reemplaza los de los dos equipos cuando llega la
+    # llave; sin nada capturado no se manda (se conservan los del sitio).
+    pitching = team_pitching(away, home, away.team_id) + team_pitching(home, away, home.team_id)
+    if pitching:
+        payload["pitching"] = pitching
     return payload

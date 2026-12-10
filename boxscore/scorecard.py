@@ -13,6 +13,10 @@ Reglas:
   qué base entró. El bateador conserva PA/AB/H/RBI y los robos hasta esa base;
   el corredor se lleva lo que pasó después (R, SB, PK, LOB) sin turno al bat.
   La carrera de la entrada es la misma (una sola jugada).
+- Lanzadores: lo que recibió cada uno sale de los turnos del equipo contrario.
+  El turno es del lanzador que estaba en la loma cuando llegó el bateador
+  (entrada y outs de entonces): el abridor o el último relevista que ya había
+  entrado. La carrera es del que permitió que el corredor se embasara.
 - Vuelta al orden: si en una entrada batean los 9 sin llegar a 3 outs, la
   entrada sigue en otra columna (``TeamGame.columns``) con el mismo turno que la
   abrió; outs y corredores en base pasan de una columna a la otra. Por eso las
@@ -31,7 +35,10 @@ from boxscore.models import (
     WALKS,
     Batter,
     BatterLine,
+    PITCHER_COUNTING,
     PlateAppearance,
+    Pitcher,
+    PitcherLine,
     TeamGame,
 )
 
@@ -488,3 +495,74 @@ def batter_line(batter: Batter, states: list[InningState],
 
 def is_stranded(play: PlateAppearance, state: InningState) -> bool:
     return play.on_base and state.complete
+
+
+# --------------------------------------------------------------- lanzadores
+PITCHER_HITS = {"1B": "singles", "IH": "singles", "2B": "doubles", "3B": "triples", "HR": "hr"}
+
+
+def pitcher_at(pitchers: list[Pitcher], inning: int, outs: int) -> Pitcher | None:
+    """Quién lanzaba con esos outs en la entrada: el último relevista que ya
+    había entrado (entrada y outs) o el abridor. Con los mismos outs, el
+    relevista toma desde el primer bateador con esos outs."""
+    if not pitchers:
+        return None
+    current = pitchers[0]
+    for p in pitchers[1:]:
+        if p.entered_inning is None:
+            continue
+        if p.entered_inning * 3 + p.entered_outs <= inning * 3 + outs:
+            current = p
+    return current
+
+
+def pitching_lines(pitchers: list[Pitcher], batting: TeamGame,
+                   states: list[InningState] | None = None) -> list[PitcherLine]:
+    """Lo que recibió cada lanzador (en el orden de ``pitchers``), de los
+    turnos de ``batting`` (el equipo contrario) en el scorecard. IN sale de
+    los outs de cada turno (con el del corredor en un doble play)."""
+    if states is None:
+        states = compute_innings(batting)
+    lines = [PitcherLine() for _ in pitchers]
+    index = {id(p): i for i, p in enumerate(pitchers)}
+    for st in states:
+        if st.leadoff is None:
+            continue
+        for i, slot in enumerate(st.batted):
+            play = _slot_play(batting, slot, st.column)
+            if play is None:
+                continue
+            before = st.outs_before(slot)
+            after = st.outs_before(st.batted[i + 1]) if i + 1 < len(st.batted) else st.outs
+            pitcher = pitcher_at(pitchers, st.inning, before)
+            if pitcher is None:
+                continue
+            line = lines[index[id(pitcher)]]
+            hit = PITCHER_HITS.get(play.result)
+            if hit:
+                line.h += 1
+                setattr(line, hit, getattr(line, hit) + 1)
+            line.k += play.result in STRIKEOUTS
+            line.bb += play.result in WALKS
+            line.hbp += play.result == "HBP"
+            line.r += play.scored
+            line.outs += max(after - before, 0)
+    return lines
+
+
+def pitcher_er(pitcher: Pitcher, line: PitcherLine) -> int:
+    """Carreras limpias: las capturadas o, si no se corrigieron, las de R."""
+    return line.r if pitcher.er is None else pitcher.er
+
+
+def pitching_totals(pitchers: list[Pitcher], lines: list[PitcherLine]) -> tuple[PitcherLine, dict[str, int]]:
+    """Totales: lo calculado y lo capturado (er, pitches, balks)."""
+    total = PitcherLine()
+    for stat in PITCHER_COUNTING:
+        setattr(total, stat, sum(getattr(line, stat) for line in lines))
+    typed = {
+        "er": sum(pitcher_er(p, line) for p, line in zip(pitchers, lines)),
+        "pitches": sum(p.pitches for p in pitchers),
+        "balks": sum(p.balks for p in pitchers),
+    }
+    return total, typed

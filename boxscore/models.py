@@ -303,6 +303,53 @@ def format_rate(value: float) -> str:
     return text[1:] if text.startswith("0") else text
 
 
+@dataclass(eq=False)  # por identidad, como Batter
+class Pitcher:
+    """Lanzador del equipo: el abridor (el primero) o un relevista.
+
+    Lo que recibió (H, R, K, BB, outs...) no se guarda: sale de los turnos del
+    equipo contrario en el scorecard (``scorecard.pitching_lines``). Solo se
+    capturan ER (None = igual a R), lanzamientos y balks."""
+
+    name: str = ""
+    player_id: int | None = None  # jugador en eljuegoperfecto.com (None = a mano)
+    # Relevistas: entrada (no columna) y outs que había cuando entró a lanzar.
+    entered_inning: int | None = None
+    entered_outs: int = 0
+    er: int | None = None  # carreras limpias (None = las mismas que R)
+    pitches: int = 0       # NP: número de lanzamientos
+    balks: int = 0         # BK
+
+
+@dataclass
+class PitcherLine:
+    """Lo que recibió un lanzador (o los totales), calculado del scorecard."""
+
+    outs: int = 0
+    h: int = 0
+    singles: int = 0
+    doubles: int = 0
+    triples: int = 0
+    hr: int = 0
+    r: int = 0
+    k: int = 0
+    bb: int = 0
+    hbp: int = 0
+
+    @property
+    def ip(self) -> str:
+        return innings_pitched(self.outs)
+
+
+PITCHER_COUNTING = ["outs", "h", "singles", "doubles", "triples", "hr", "r", "k", "bb", "hbp"]
+
+
+def innings_pitched(outs: int) -> str:
+    """Entradas lanzadas: 16 outs = '5.1' (5 entradas y 1 out)."""
+    whole, rest = divmod(outs, 3)
+    return f"{whole}.{rest}" if rest else str(whole)
+
+
 @dataclass
 class TeamGame:
     name: str
@@ -319,6 +366,8 @@ class TeamGame:
     # entrada batean los 9 sin 3 outs, la entrada sigue en otra columna (la
     # "6 (2)"), con la misma entrada.
     columns: list[int] = field(default_factory=lambda: list(range(1, INNINGS + 1)))
+    # Lanzadores del equipo (le lanzan al contrario): el abridor y sus relevistas.
+    pitchers: list[Pitcher] = field(default_factory=lambda: [Pitcher()])
 
     def batters(self) -> list[Batter]:
         """Todos los bateadores (titulares y sustitutos) en orden."""

@@ -185,3 +185,29 @@ QPushButton#nextButton:disabled { background: #1f262e; color: #4a5563; }
 #sbSituation { color: #ffffff; font-size: 13pt; font-weight: bold; }
 #sbStackCaption { color: #9aa3ad; font-size: 9pt; font-weight: bold; }
 #sbSlimCaption { color: #9aa3ad; font-size: 8pt; font-weight: bold; }
+
+/* Número de jugadores / lanzadores junto al nombre de la pestaña */
+QLabel#tabCount {
+    background: #2b333c;
+    color: #c5ccd4;
+    border-radius: 8px;
+    padding: 0 7px;
+    font-size: 8pt;
+    font-weight: bold;
+    min-height: 16px;
+}
+QTabBar#viewTabs::tab { padding: 6px 14px; font-size: 9pt; }
+/* Lanzadores */
+QTableWidget#pitchingTable, #pitchingTable QLineEdit, #pitchingTable QComboBox,
+#pitchingTable QSpinBox { font-size: 9pt; }
+#pitchingTable QHeaderView::section { font-size: 9pt; padding: 4px; }
+#pitchingTable QComboBox#enteredInning { min-width: 34px; }
+#pitchingTable QComboBox#enteredOuts { min-width: 62px; }
+#pitchingTable QComboBox[provisional="true"] {
+    background: #3a3216;
+    border-color: #f5c46b;
+}
+#pitchingTable QComboBox[provisional="true"] QLineEdit { background: transparent; font-style: italic; }
+QPushButton#addRelieverButton { color: #7ee2a8; border-color: #2f6b4a; font-weight: bold; padding: 4px 10px; }
+QLabel#reliefArrow { color: #9aa3ad; background: transparent; font-size: 13pt; }
+QLabel#pitchingNote { color: #9aa3ad; background: transparent; font-size: 9pt; }
