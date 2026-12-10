@@ -10,13 +10,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from PySide6.QtCore import QEvent, QObject, QSize, QStringListModel, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
-    QCompleter,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -71,6 +70,7 @@ from boxscore.scorecard import (
 from boxscore.storage import play_from_dict, play_to_dict
 from boxscore.widgets.diamond import CURRENT_ROLE, DIAMOND_ROLE, DiamondDelegate, DiamondInfo
 from boxscore.widgets.icons import make_icon
+from boxscore.widgets.name_search import NameCompleter, name_model, set_labels
 from boxscore.widgets.play_editor import PlayEditor
 from boxscore.widgets.player_stats_window import PlayerStatsWindow
 
@@ -340,16 +340,13 @@ class LineupTable(QTableWidget):
         """Autocompletado con el roster: al escoger un jugador se ponen su
         nombre, su posición (si el turno no tenía) y su id del servidor.
         No se ofrecen (ni se aceptan) los jugadores que ya están en el lineup."""
-        model = QStringListModel(name)
-        completer = QCompleter(model, name)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        completer.setFilterMode(Qt.MatchFlag.MatchContains)
-        completer.setMaxVisibleItems(12)
+        model = name_model([], name)
+        completer = NameCompleter(model, name)
         name.setCompleter(completer)
         name.setToolTip("Escribe para buscar en el roster del equipo")
 
         def refresh() -> None:  # el lineup cambia al capturar los otros turnos
-            model.setStringList([p.label() for p in self.available_roster(batter)])
+            set_labels(model, [p.label() for p in self.available_roster(batter)])
 
         refresh()
         name.installEventFilter(_FocusRefresh(name, refresh))

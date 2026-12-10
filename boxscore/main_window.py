@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from boxscore.app_info import APP_NAME, APP_VERSION, SITE_URL, build_text
+from boxscore.app_info import APP_NAME, APP_VERSION, DEFAULT_LOGIN_USER, SITE_URL, build_text
 from boxscore.ejp_api import ApiError, EjpClient, GameDetail
 from boxscore.ejp_sync import game_team, lineup_problems, scorecard_payload
 from boxscore.pdf_export import default_file_name, export_pdf
@@ -93,7 +93,7 @@ class MainWindow(QMainWindow):
         self.rosters = rosters
         self._game_ref: tuple[int | None, int | None] = (None, None)  # (torneo, partido)
         self._game_detail: GameDetail | None = None  # último partido consultado
-        self._last_user = ""
+        self._last_user = DEFAULT_LOGIN_USER
         self.setWindowTitle(APP_NAME)
         # Archivo va primero en la barra de menús.
         self.file_menu = self.menuBar().addMenu("Archivo")

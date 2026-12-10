@@ -5,6 +5,8 @@ APP_NAME = "The Perfect Boxscore"
 APP_VERSION = "1.0"
 SITE_URL = "https://www.eljuegoperfecto.com"
 BUILD_PLACE = "Mazatlán, Sinaloa"
+# Usuario que aparece ya escrito en el login (se puede cambiar ahí mismo).
+DEFAULT_LOGIN_USER = "luisfran301@gmail.com"
 
 try:  # lo escribe packaging/*/build al generar el ejecutable
     from boxscore._build_info import BUILD_DATE

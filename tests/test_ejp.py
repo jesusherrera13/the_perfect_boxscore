@@ -319,7 +319,8 @@ def test_player_already_in_lineup_is_not_offered_nor_accepted(app):
     # El 2.º turno ya no ofrece a Acuña (el 1.º sí se sigue ofreciendo a sí mismo).
     assert table.available_roster(window.away.lineup[1][0]) == [RosterPlayer(2, "Iván Barret", "10", "SS")]
     QApplication.sendEvent(second, QFocusEvent(QEvent.Type.FocusIn))  # entra al campo
-    assert second.completer().model().stringList() == ["#10 Iván Barret (SS)"]
+    offered = second.completer().model()
+    assert [offered.item(r).text() for r in range(offered.rowCount())] == ["#10 Iván Barret (SS)"]
     assert [p.player_id for p in table.available_roster(window.away.lineup[0][0])] == [1, 2]
 
     # Aunque llegue la selección (o se escriba el nombre a mano), se rechaza.

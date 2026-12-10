@@ -28,6 +28,7 @@ from boxscore.ejp_api import RosterPlayer
 from boxscore.models import INNINGS, Pitcher, PitcherLine, TeamGame
 from boxscore.scorecard import pitcher_er, pitching_lines, pitching_totals
 from boxscore.widgets.icons import make_icon
+from boxscore.widgets.name_search import search_in_combo
 from boxscore.widgets.stat_spin import StatSpinBox
 
 RELIEF_ARROW = "↳"
@@ -206,6 +207,7 @@ class PitchingPanel(QWidget):
         name.setToolTip("Escribe el nombre o elígelo del roster del equipo")
         roster = self.available_roster(pitcher)
         name.addItems([p.label() for p in roster])
+        search_in_combo(name)  # cualquier parte del nombre, sin acentos
         current = next((p for p in self.roster if p.player_id == pitcher.player_id), None)
         name.setCurrentIndex(-1)
         name.setEditText(current.label() if current is not None else pitcher.name)
