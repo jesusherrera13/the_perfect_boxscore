@@ -101,6 +101,7 @@ class MainWindow(QMainWindow):
         self.login_action.setShortcut(QKeySequence("Ctrl+L"))
         self.logout_action = self.file_menu.addAction("Cerrar sesión", self.logout)
         self.logout_action.setEnabled(False)
+        self.logout_action.setVisible(False)
         self.file_menu.addSeparator()
         self.quit_action = self.file_menu.addAction("Salir", self.close)
         self.quit_action.setShortcut(QKeySequence.StandardKey.Quit)
@@ -321,6 +322,15 @@ class MainWindow(QMainWindow):
         return result
 
     def show_login(self) -> None:
+        if self.client.session is not None:
+            return
+        if self._has_captured_data() and QMessageBox.question(
+                self, "Login",
+                "Al iniciar sesión se perderán los cambios que tengas capturados.\n\n"
+                "¿Continuar?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
         dialog = LoginDialog(self.client, self, usuario=self._last_user)
         if dialog.exec() != LoginDialog.DialogCode.Accepted:
             return
@@ -333,7 +343,9 @@ class MainWindow(QMainWindow):
         self._set_logged_in(False)
 
     def _set_logged_in(self, logged: bool) -> None:
+        self.login_action.setVisible(not logged)
         self.login_action.setEnabled(not logged)
+        self.logout_action.setVisible(logged)
         self.logout_action.setEnabled(logged)
         self.selector.setVisible(logged)
         if not logged:
