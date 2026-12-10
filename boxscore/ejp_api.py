@@ -143,6 +143,8 @@ class PlayInfo:
     dp_runner_order: int | None = None
     runner_order: int | None = None
     runner_base: int = 0
+    # Renglón del bateador en cuyo turno fue el out en base (corredor forzado en un FC).
+    out_during_order: int | None = None
 
     @classmethod
     def from_dict(cls, d: dict) -> PlayInfo:
@@ -155,7 +157,7 @@ class PlayInfo:
                    bool(d.get("scored")), bool(d.get("out_on_base")), int(d.get("sequence") or 1),
                    str(d.get("out_type") or ""), str(d.get("out_notation") or ""), steals,
                    str(d.get("dp_notation") or ""), opt("dp_runner_order"), opt("runner_order"),
-                   int(d.get("runner_base") or 0))
+                   int(d.get("runner_base") or 0), opt("out_during_order"))
 
 
 @dataclass

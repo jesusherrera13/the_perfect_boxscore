@@ -22,6 +22,7 @@ from boxscore.models import (
     OTHER,
     OUTS,
     OUTS_BY_RESULT,
+    RUNNER_OUT_RESULTS,
     STEAL_NAMES,
     PlateAppearance,
 )
@@ -678,8 +679,10 @@ class PlayEditor(QFrame):
             btn.setEnabled(play.has_pinch_runner and base <= max_base)
         self.pr_base_group.setExclusive(True)
 
-        # Doble play: se elige el corredor que fue el otro out.
-        is_dp = play.result == "DP"
+        # Doble play: se elige el corredor que fue el otro out; bola ocupada: el
+        # corredor forzado (su out cuenta en este turno).
+        is_dp = play.result in RUNNER_OUT_RESULTS
+        self.dp_caption.setText("Bola ocupada" if play.result == "FC" else "Doble play")
         self.dp_caption.setVisible(is_dp)
         self.dp_row.setVisible(is_dp)
         for btn in self.dp_group.buttons():

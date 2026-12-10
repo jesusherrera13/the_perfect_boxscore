@@ -773,3 +773,24 @@ def test_pitching_is_sent_and_loaded_back():
     assert scorecard_payload(away, team)["pitching"] == payload["pitching"]
     # Sin lanzadores en el sitio: el abridor en blanco
     assert len(game_team(GameDetail.from_dict(GAME_JSON).home).pitchers) == 1
+
+
+def test_fc_forced_runner_goes_as_out_during_and_comes_back():
+    away = TeamGame(name="Venados", team_id=10)
+    b = [slot[0] for slot in away.lineup]
+    for slot, batter in enumerate(b):
+        batter.name = f"Jugador {slot + 1}"
+    b[0].plays[1] = PlateAppearance(result="1B", reached=1)
+    b[1].plays[1] = PlateAppearance(result="FC", notation="6", reached=1, dp_runner=0)
+    payload = scorecard_payload(away, TeamGame(name="Tomateros", team_id=20))
+    runner = payload["batting"][0]["plate_appearances"][0]
+    assert runner["out_on_base"] and runner["out_during_order"] == 2 and not runner["scored"]
+    assert payload["batting"][1]["plate_appearances"][0]["out_during_order"] is None
+
+    data = dict(GAME_JSON, away=dict(GAME_JSON["away"], batting=_as_server(payload, 10)))
+    team = game_team(GameDetail.from_dict(data).away)
+    assert team.lineup[1][0].plays[1].dp_runner == 0
+    assert not team.lineup[0][0].plays[1].out_on_base
+    again = scorecard_payload(team, TeamGame(name="Tomateros", team_id=20))
+    assert [l["plate_appearances"] for l in again["batting"]] == \
+        [l["plate_appearances"] for l in payload["batting"]]

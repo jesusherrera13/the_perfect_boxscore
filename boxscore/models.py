@@ -19,6 +19,11 @@ OTHER = ["FC", "ROE", "SF", "SH"]
 # ("3U DP" = 1 out); el del corredor lo suma compute_innings cuando se indica
 # quién fue (``dp_runner``).
 OUTS_BY_RESULT = {"K": 1, "ꓘ": 1, "GO": 1, "FO": 1, "LO": 1, "SF": 1, "SH": 1, "DP": 1}
+# Jugadas en las que se indica el corredor puesto out en la misma jugada (``dp_runner``):
+# el otro out del doble play y el corredor forzado en una bola ocupada (FC). Ese out
+# se cuenta en el turno del bateador: si es el 3ro, el bateador ya terminó su turno
+# y la entrada siguiente la abre el que sigue.
+RUNNER_OUT_RESULTS = {"DP", "FC"}
 # Base a la que llega el bateador por defecto (0 = out, 4 = anotó).
 DEFAULT_BASE = {
     "1B": 1, "IH": 1, "2B": 2, "3B": 3, "HR": 4,
@@ -53,6 +58,8 @@ class PlateAppearance:
     # out en ese DP; ese out lo suma compute_innings al procesar el DP.
     dp_runner: int | None = None
     dp_out: bool = False
+    # Jugada en que fue ese out del corredor ("DP" o "FC"); la calcula compute_innings.
+    dp_out_in: str = "DP"
     # Out del corredor en el DP, capturado en su propio turno ("6-4"); la parte
     # del bateador va en su ``notation`` ("4-3"). Cada uno se lleva 1 out.
     dp_notation: str = ""
@@ -160,11 +167,13 @@ class PlateAppearance:
         return f"PC {self.tag_out_notation}"
 
     def dp_label(self, out_number: int | None) -> str:
-        """'6-4 DP②' en la casilla del corredor puesto out en un doble play."""
+        """'6-4 DP②' en la casilla del corredor puesto out en un doble play
+        ('FC②' si lo forzaron en una bola ocupada)."""
         if not self.dp_out:
             return ""
-        dp = "DP" + (CIRCLED.get(out_number, "") if out_number else "")
-        return f"{self.dp_notation} {dp}" if self.dp_notation else dp
+        dp = self.dp_out_in + (CIRCLED.get(out_number, "") if out_number else "")
+        notation = self.dp_notation if self.dp_out_in == "DP" else ""
+        return f"{notation} {dp}" if notation else dp
 
     def label(self) -> str:
         """Texto corto para la casilla: '1B-9', '6-3', 'F8', '4-6-3 DP', 'K'."""

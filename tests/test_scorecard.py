@@ -113,3 +113,38 @@ def test_double_play_without_runner_counts_one_out():
     b[2].plays[1].dp_runner = 0
     first = compute_innings(team)[0]
     assert first.outs == 3 and first.complete and first.dp_outs == {0: 2}
+
+
+def fc_team():
+    """2da entrada: K del 6to, IH del 7mo, 1B del 8vo, K del 9no y FC del 1ro con
+    out forzado del 8vo en segunda (el 3er out)."""
+    team = TeamGame(name="Venados")
+    b = [slot[0] for slot in team.lineup]
+    for slot, result in enumerate(["K", "BB", "GO", "BB", "K"]):
+        b[slot].plays[1] = play(result)
+    b[5].plays[2] = play("K")
+    b[6].plays[2] = play("IH", reached=2)
+    b[7].plays[2] = play("1B")
+    b[8].plays[2] = play("K")
+    b[0].plays[2] = play("FC", "6", dp_runner=7)
+    return team, b
+
+
+def test_fc_runner_out_closes_inning_on_the_fc_batter():
+    team, b = fc_team()
+    states = compute_innings(team)
+    second = states[1]
+    assert second.leadoff == 5 and second.batted == [5, 6, 7, 8, 0]
+    assert second.complete and second.third_out_slot == 0
+    assert second.next_leadoff == 1                      # abre la 3ra el 2do, no el 1ro
+    assert b[7].plays[2].dp_out and b[7].plays[2].dp_label(3) == "FC③"
+    assert second.lob == 2                               # el 7mo y el del FC
+    assert cell_state(team, states, b[1], 1, 2) == CELL_NEXT_INNING
+    assert states[2].leadoff == 1
+
+
+def test_fc_without_runner_does_not_add_an_out():
+    team, b = fc_team()
+    b[0].plays[2].dp_runner = None
+    second = compute_innings(team)[1]
+    assert not second.complete and second.outs == 2 and second.next_to_bat == 1

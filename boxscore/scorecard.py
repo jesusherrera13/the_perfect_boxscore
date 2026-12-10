@@ -7,7 +7,8 @@ Reglas:
   cierra: las casillas de los turnos que no batearon se deshabilitan y la del
   siguiente bateador se marca con "→ Nª" (abre la entrada siguiente).
 - Outs: los de la jugada del bateador (1; en un DP, +1 si se indica el corredor
-  que fue el otro out) + 1 por cada "out en base".
+  que fue el otro out; en una bola ocupada, +1 por el corredor forzado que se
+  indique) + 1 por cada "out en base".
 - LOB: corredores que siguen en base al cerrarse la entrada.
 - Corredor emergente: la jugada del bateador guarda quién corrió por él y en
   qué base entró. El bateador conserva PA/AB/H/RBI y los robos hasta esa base;
@@ -36,6 +37,7 @@ from boxscore.models import (
     Batter,
     BatterLine,
     PITCHER_COUNTING,
+    RUNNER_OUT_RESULTS,
     PlateAppearance,
     Pitcher,
     PitcherLine,
@@ -140,6 +142,7 @@ def compute_innings(team: TeamGame) -> list[InningState]:
         state.started = bool(plays)
         for p in plays:
             p.dp_out = False  # se vuelve a marcar abajo, siguiendo el orden al bat
+            p.dp_out_in = "DP"
 
         if state.leadoff is not None:
             for k in range(LINEUP_SIZE):
@@ -149,7 +152,7 @@ def compute_innings(team: TeamGame) -> list[InningState]:
                 if play is None:
                     state.next_to_bat = slot
                     break
-                if play.result == "DP" and play.dp_runner is not None:
+                if play.result in RUNNER_OUT_RESULTS and play.dp_runner is not None:
                     # El corredor: su última jugada de la entrada antes de este turno.
                     owner = next((st for st in [state, *reversed(earlier)]
                                   if play.dp_runner in st.batted), None)
@@ -157,6 +160,7 @@ def compute_innings(team: TeamGame) -> list[InningState]:
                               if owner is not None else None)
                     if runner is not None and runner.on_base:
                         runner.dp_out = True
+                        runner.dp_out_in = play.result
                         state.outs += 1  # el out del corredor (antes que el del bateador)
                         owner.dp_outs[play.dp_runner] = min(state.outs, 3)
                 state.batted.append(slot)
@@ -375,10 +379,11 @@ def runners_on_base(team: TeamGame, states: list[InningState], slot: int,
 
 def dp_candidates(team: TeamGame, states: list[InningState], slot: int,
                   inning: int) -> dict[int, int]:
-    """Corredores que pudieron ser el otro out del doble play de ``slot``:
-    turno -> base en que estaba (los que seguían en base al llegar al bat)."""
+    """Corredores que pudieron ser el otro out del doble play (o el forzado en
+    la bola ocupada) de ``slot``: turno -> base en que estaba (los que seguían
+    en base al llegar al bat)."""
     own = _slot_play(team, slot, inning)
-    mine = own.dp_runner if own is not None and own.result == "DP" else None
+    mine = own.dp_runner if own is not None and own.result in RUNNER_OUT_RESULTS else None
     found: dict[int, int] = {}
     for _, s, play in inning_sequence(team, states, slot, inning):
         # Si este mismo DP ya lo marcó out, sigue siendo candidato.

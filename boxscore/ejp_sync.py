@@ -95,6 +95,8 @@ def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
         if batter.entered_inning is not None:
             batter.entered_inning = team.first_column(batter.entered_inning)
 
+    # Corredores puestos out en el turno de otro bateador: (jugada, turno, entrada, renglón del bateador)
+    outs_during: list[tuple[PlateAppearance, int, int, int]] = []
     for batter, plays in placed:
         slot_idx = next(i for i, s in enumerate(team.lineup) if any(b is batter for b in s))
         seen: dict[int, int] = {}  # entrada -> turnos ya puestos
@@ -121,6 +123,23 @@ def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
                 play.pinch_runner, play.pinch_base = runner[1], info.runner_base
                 play.fix_pinch_runner()
             batter.plays[column] = play
+            if info.out_on_base and info.out_during_order:
+                outs_during.append((play, slot_idx, info.inning, info.out_during_order))
+
+    # Corredor forzado en una bola ocupada: en la web es un out en base "en el turno de"
+    # quien bateó el FC; en la app es el corredor indicado en el FC (su out cuenta ahí).
+    for play, runner_slot, inning, order in outs_during:
+        if order not in where:
+            continue
+        fc_slot, fc_sub = where[order]
+        fc_batter = team.lineup[fc_slot][fc_sub]
+        fc = next((p for c, p in sorted(fc_batter.plays.items())
+                   if team.inning_of(c) == inning and p.result == "FC" and p.dp_runner is None), None)
+        if fc is not None and fc_slot != runner_slot:
+            fc.dp_runner = runner_slot
+            play.out_on_base = False
+            play.picked_off = False
+            play.pickoff_notation = play.tag_out_notation = ""
 
     pitchers = [Pitcher(name="" if p.player_id is None and AUTO_PITCHER.fullmatch(p.name.strip())
                         else p.name,
@@ -190,6 +209,15 @@ def team_batting(team: TeamGame, team_id: int) -> list[dict]:
     rows = team_rows(team)
     row_of = {id(b): n for n, (_, _, b) in enumerate(rows, start=1)}
     states = compute_innings(team)
+    # Corredores forzados en una bola ocupada: van como out en base en el turno del bateador del FC
+    fc_outs: dict[int, int | None] = {}
+    for slot_idx, _, batter in rows:
+        for column, play in batter.plays.items():
+            if play.result == "FC" and play.dp_runner is not None and column <= team.n_columns \
+                    and team.active_batter(slot_idx, column) is batter:
+                runner_play = _dp_runner_play(team, states, play.dp_runner, column)
+                if runner_play is not None and runner_play.dp_out:
+                    fc_outs[id(runner_play)] = row_of.get(id(batter))
     lines = []
     for slot_idx, sub_idx, batter in rows:
         appearances = []
@@ -215,7 +243,11 @@ def team_batting(team: TeamGame, team_id: int) -> list[dict]:
                 "dp_runner_order": None,
                 "runner_order": None,
                 "runner_base": None,
+                "out_during_order": None,
             }
+            if id(play) in fc_outs:
+                appearance.update(out_on_base=True, scored=False, out_type=None, out_notation=None,
+                                  out_during_order=fc_outs[id(play)])
             if play.result == "DP" and play.dp_runner is not None \
                     and 0 <= play.dp_runner < len(team.lineup):
                 runner_play = _dp_runner_play(team, states, play.dp_runner, column)

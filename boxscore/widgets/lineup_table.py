@@ -40,6 +40,7 @@ from boxscore.models import (
     STEAL_NAMES,
     LINEUP_SIZE,
     POSITIONS,
+    RUNNER_OUT_RESULTS,
     Batter,
     BatterLine,
     TeamGame,
@@ -609,7 +610,8 @@ class LineupTable(QTableWidget):
             if play.dp_out:
                 dp = play.dp_label(self.states[inning - 1].dp_outs.get(slot))
                 extra.append(dp)
-                style, detail = "out_on_base", f"Out en doble play ({dp})"
+                kind = "doble play" if play.dp_out_in == "DP" else "bola ocupada"
+                style, detail = "out_on_base", f"Out en {kind} ({dp})"
             elif play.pickoff_label():
                 extra.append(play.pickoff_label())
                 style, detail = "out_on_base", f"Out por revire ({play.pickoff_label()})"
@@ -1275,11 +1277,11 @@ class LineupPanel(QWidget):
         title = ""  # turno, nombre y entrada se ven en la tabla de estadísticas
         play = batter.play(inning)
         dp_runners = []
-        if play.result == "DP":
+        if play.result in RUNNER_OUT_RESULTS:
             team = self.table.team
             candidates = dp_candidates(team, self.table.states, slot, inning)
             if play.dp_runner is None and len(candidates) == 1:
-                # Un solo corredor en base: él fue el otro out.
+                # Un solo corredor en base: él fue el otro out (o el forzado en el FC).
                 play.dp_runner = next(iter(candidates))
                 self.table.play_changed(merge=True)  # vuelve a llamar a _refresh_editor
                 return
@@ -1292,7 +1294,7 @@ class LineupPanel(QWidget):
         else:
             # Outs de la entrada tras la jugada de la casilla (sin jugada = los que hay).
             state = self.table.states[inning - 1]
-            runner_out = play.result == "DP" and play.dp_runner in state.dp_outs
+            runner_out = play.result in RUNNER_OUT_RESULTS and play.dp_runner in state.dp_outs
             outs = min(state.outs_before(slot) + play.outs + runner_out, 3)
         self.editor.set_target(
             play,
