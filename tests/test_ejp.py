@@ -574,6 +574,9 @@ def test_pending_photos_are_sent_after_login_and_remembered(app, tmp_path, monke
 
     monkeypatch.setattr("boxscore.main_window.LoginDialog.exec",
                         lambda self: (self.client.login("j", "x"), self.DialogCode.Accepted)[1])
+    # Hay un jugador capturado: se acepta el aviso de que se perderán los cambios.
+    monkeypatch.setattr("boxscore.main_window.QMessageBox.question",
+                        lambda *a, **k: QMessageBox.StandardButton.Yes)
     window.show_login()
     app.processEvents()                                      # fotos pendientes tras el login
     assert sent == [1] and not batter.photo_pending

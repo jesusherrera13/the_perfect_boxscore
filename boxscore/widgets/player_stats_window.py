@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from boxscore import i18n
 from boxscore.models import Batter, BatterLine, SeasonLine, format_rate
 
 PHOTO_SIZE = (180, 220)  # ancho, alto (px) de la foto de perfil
@@ -131,7 +132,7 @@ class PlayerStatsWindow(QWidget):
         view_row.setContentsMargins(0, 0, 0, 0)
         view_row.setSpacing(0)
         for view, text in ((GAME, "Juego"), (SEASON, "Temporada")):
-            button = QPushButton(text, objectName="viewButton", checkable=True)
+            button = i18n.bind(QPushButton(objectName="viewButton", checkable=True), text)
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             button.setChecked(view == GAME)
             button.clicked.connect(lambda _=False, v=view: self.set_view(v))
@@ -183,7 +184,8 @@ class PlayerStatsWindow(QWidget):
         self.name_label = QLabel(objectName="playerName")
         self.info_label = QLabel(objectName="playerInfo")
         self.table = QTableWidget(1, len(self.stats), objectName="playerStats")
-        self.table.setHorizontalHeaderLabels([h for h, _ in self.stats])
+        self._set_stat_headers()
+        i18n.hub.changed.connect(self._on_language_changed)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
@@ -236,8 +238,9 @@ class PlayerStatsWindow(QWidget):
             grid = QGridLayout(row)
             grid.setContentsMargins(12, 4, 12, 4)
             grid.setHorizontalSpacing(16)
-            label = QLabel(title, objectName="seasonLabel",
+            label = QLabel(objectName="seasonLabel",
                            alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            i18n.bind(label, title, kind="code" if title == "AVG" else "text")
             label.setFixedWidth(120)
             value = QLabel(objectName="seasonValue")
             grid.addWidget(label, 0, 0)
@@ -301,8 +304,18 @@ class PlayerStatsWindow(QWidget):
         for col, (_, attr) in enumerate(self.stats):
             self.table.item(0, col).setText(self.stat_text(line, attr) if line else "")
         self._fit_name(name.upper())
-        self.season_kicker.setText(" · ".join(x for x in (team.upper(), "TEMPORADA") if x))
+        self.season_kicker.setText(" · ".join(x for x in (team.upper(), i18n.tr("TEMPORADA")) if x))
         self._refresh_photos()
+
+    def _set_stat_headers(self) -> None:
+        self.table.setHorizontalHeaderLabels([i18n.code(h) for h, _ in self.stats])
+        for col, (h, _) in enumerate(self.stats):
+            self.table.horizontalHeaderItem(col).setToolTip(i18n.stat_name(h))
+
+    def _on_language_changed(self, *_) -> None:
+        self._set_stat_headers()
+        team = self.team_name
+        self.season_kicker.setText(" · ".join(x for x in (team.upper(), i18n.tr("TEMPORADA")) if x))
 
     def set_season(self, line: SeasonLine | None, note: str = "") -> None:
         """Estadísticas de la temporada del jugador (None = sin datos) y un

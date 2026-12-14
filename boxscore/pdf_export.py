@@ -33,7 +33,8 @@ from PySide6.QtGui import (
     QPen,
 )
 
-from boxscore.models import INNINGS, TeamGame, team_totals
+from boxscore import i18n
+from boxscore.models import HITS, INNINGS, ON_BASE, OTHER, OUTS, TeamGame, team_totals
 from boxscore.scorecard import (
     CELL_INACTIVE,
     CELL_NEXT_INNING,
@@ -48,6 +49,7 @@ from boxscore.scorecard import (
     runs_by_inning,
 )
 from boxscore.widgets.diamond import PRINT_COLORS, DiamondInfo, paint_diamond
+from boxscore.widgets.play_editor import FIELDERS
 from boxscore.widgets.lineup_table import (
     PINCH_MARK,
     STATS,
@@ -98,8 +100,8 @@ def export_pdf(path: str | Path, away: TeamGame, home: TeamGame, innings: bool =
     """
     path = Path(path)
     teams = [
-        _Team("away", away, compute_innings(away), "Visitante"),
-        _Team("home", home, compute_innings(home), "Local"),
+        _Team("away", away, compute_innings(away), i18n.tr("Visitante")),
+        _Team("home", home, compute_innings(home), i18n.tr("Local")),
     ]
     writer = QPdfWriter(str(path))
     writer.setResolution(RESOLUTION)
@@ -194,12 +196,16 @@ def _draw_page_header(painter: QPainter, rect: QRectF) -> float:
     return rect.bottom()
 
 
-def _draw_footer(painter: QPainter, rect: QRectF, printed_at: datetime) -> None:
-    """Pie: solo la fecha y hora de impresión."""
+def _draw_footer(painter: QPainter, rect: QRectF, printed_at: datetime,
+                 spanish: bool = False) -> None:
+    """Pie: solo la fecha y hora de impresión (``spanish``: aunque la interfaz
+    esté en inglés)."""
     painter.setPen(QPen(GRID, 0.6))
     painter.drawLine(rect.topLeft() + QPointF(0, 3), rect.topRight() + QPointF(0, 3))
     _text(painter, rect.adjusted(0, 4, 0, 0),
-          f"Impreso el {printed_at:%d/%m/%Y} a las {printed_at:%H:%M}",
+          (f"Printed on {printed_at:%m/%d/%Y} at {printed_at:%H:%M}"
+           if i18n.language() == i18n.EN and not spanish
+           else f"Impreso el {printed_at:%d/%m/%Y} a las {printed_at:%H:%M}"),
           7.5, color=MUTED, align=Qt.AlignmentFlag.AlignLeft)
 
 
@@ -213,7 +219,7 @@ def _draw_line_score(painter: QPainter, origin: QPointF, teams: list[_Team]) -> 
     """Marcador: equipo | 1..9 | R H E. Regresa la ``y`` final."""
     name_w, cell_w, row_h = 150, 24, 17
     x0, y = origin.x(), origin.y()
-    headers = [str(i) for i in range(1, INNINGS + 1)] + ["R", "H", "E"]
+    headers = [str(i) for i in range(1, INNINGS + 1)] + [i18n.code(h) for h in ("R", "H", "E")]
     _cell_rect(painter, QRectF(x0, y, name_w, row_h), HEADER_BG)
     for i, h in enumerate(headers):
         r = QRectF(x0 + name_w + i * cell_w, y, cell_w, row_h)
@@ -264,8 +270,9 @@ def _draw_scorecard(painter: QPainter, area: QRectF, t: _Team, innings: bool = T
 
     first_inning, first_stat = 3, 3 + n_innings
     y = area.top()
-    headers = (["#", "Jugador", "Pos"] + [t.team.column_label(c) for c in range(1, n_innings + 1)]
-               + [h for h, _ in STATS])
+    headers = (["#", i18n.tr("Jugador"), i18n.tr("Pos")]
+               + [t.team.column_label(c) for c in range(1, n_innings + 1)]
+               + [i18n.code(h) for h, _ in STATS])
     for c, h in enumerate(headers):
         r = col_rect(c, y, header_h)
         _cell_rect(painter, r, HEADER_BG)
@@ -280,9 +287,10 @@ def _draw_scorecard(painter: QPainter, area: QRectF, t: _Team, innings: bool = T
         _cell_rect(painter, col_rect(0, y, row_h))
         if not is_sub:
             _text(painter, col_rect(0, y, row_h), str(slot_idx + 1), FONT_CELL, True)
-        name = batter.name or (f"Bateador {slot_idx + 1}" if not is_sub else "Sustituto")
+        name = batter.name or (f"{i18n.tr('Bateador')} {slot_idx + 1}" if not is_sub
+                               else i18n.tr("Sustituto"))
         if is_sub:
-            entered = (f" (Ent. {t.team.column_label(batter.entered_inning)})"
+            entered = (f" ({i18n.tr('Ent.')} {t.team.column_label(batter.entered_inning)})"
                        if batter.entered_inning else "")
             name = f"{SUB_PREFIX} {name}{entered}"
         r = col_rect(1, y, row_h)
@@ -306,7 +314,8 @@ def _draw_scorecard(painter: QPainter, area: QRectF, t: _Team, innings: bool = T
     for caption in ("Totales", "LOB"):
         r = col_rect(0, y, summary_h, span=3)
         _cell_rect(painter, r, TOTALS_BG)
-        _text(painter, r, caption, FONT_CELL, True)
+        _text(painter, r, i18n.tr(caption) if caption == "Totales" else i18n.code(caption),
+              FONT_CELL, True)
         for i, state in enumerate(t.states[:n_innings]):
             cell = col_rect(first_inning + i, y, summary_h)
             _cell_rect(painter, cell, TOTALS_BG)
@@ -323,7 +332,8 @@ def _draw_scorecard(painter: QPainter, area: QRectF, t: _Team, innings: bool = T
         else:
             cell = col_rect(first_stat, y, summary_h, span=len(STATS))
             _cell_rect(painter, cell, TOTALS_BG)
-            _text(painter, cell, f"{sum(s.lob for s in t.states)} en el juego", FONT_CELL, True)
+            word = "in the game" if i18n.language() == i18n.EN else "en el juego"
+            _text(painter, cell, f"{sum(s.lob for s in t.states)} {word}", FONT_CELL, True)
         y += summary_h
 
 
@@ -336,7 +346,8 @@ def _draw_play_cell(painter: QPainter, rect: QRectF, t: _Team, batter, slot: int
                          QBrush(SKIPPED, Qt.BrushStyle.BDiagPattern))
         return
     if state == CELL_NEXT_INNING:
-        _text(painter, rect, f"→ {t.states[inning - 1].inning + 1}ª", FONT_PLAY, True, NEXT_INNING)
+        _text(painter, rect, f"→ {i18n.inning(t.states[inning - 1].inning + 1)}", FONT_PLAY, True,
+              NEXT_INNING)
         return
     if state not in (CELL_PLAYED, CELL_PINCH_RUN):
         return
@@ -386,6 +397,7 @@ def _draw_cell_content(painter: QPainter, rect: QRectF, main: str, extra: list[s
         d = QRectF(rect.left() + 2, rect.center().y() - size / 2, size, size)
         paint_diamond(painter, d, info, PRINT_COLORS)
         text_rect = rect.adjusted(size + 4, 1, -1, -1)
+    main, extra = i18n.play_text(main), [i18n.play_text(e) for e in extra]
     if extra:
         half = text_rect.height() / 2
         _text(painter, QRectF(text_rect.left(), text_rect.top(), text_rect.width(), half + 1),
@@ -394,3 +406,127 @@ def _draw_cell_content(painter: QPainter, rect: QRectF, main: str, extra: list[s
               " ".join(extra), FONT_PLAY_EXTRA, color=MUTED, fit=True)
     else:
         _text(painter, text_rect, main, FONT_PLAY, True, fit=True)
+
+
+# ------------------------------------------------------------------ glosario
+# Abreviaturas de las jugadas y de lo que se anota en la casilla. La abreviatura
+# sale en el idioma elegido (``_glossary_abbr``); la descripción, en español.
+def _glossary_sections() -> list[tuple[str, list[tuple[str, str]]]]:
+    names = i18n.PLAY_NAMES[i18n.ES]
+
+    def plays(codes):
+        return [(c, names[c]) for c in codes]
+
+    return [
+        ("Hit", plays(HITS)),
+        ("Embasado", plays(ON_BASE)),
+        ("Out", plays(OUTS)),
+        ("Otro", plays(OTHER)),
+        ("En la casilla", [
+            ("6-3", "Secuencia de fildeo: quién fildea y a quién tira (shortstop a primera)"),
+            ("3U", "Out desatendido: el mismo fildeador hace el out"),
+            ("F8", "Elevado o línea (L7): la posición de quien la atrapa va junto a la letra"),
+            ("SB", "Base robada (SB2·3 = robó 2da y 3ra; H = home)"),
+            ("PK", "Out por revire (pickoff), con la secuencia del tiro (PK\u00a01-3)"),
+            ("PC", "Out en pisa y corre, con el tiro del jardinero (PC\u00a07-2)"),
+            ("DP①", "Corredor out en el doble play; el círculo es el número de out"),
+            ("FC②", "Corredor out en la bola ocupada; el círculo es el número de out"),
+            ("CE", "Corredor emergente"),
+            ("LOB", "Quedó en base al terminar la entrada"),
+            ("RBI", "Carreras producidas por el bateador"),
+        ]),
+        ("Posiciones", [(p, FIELDERS[p][0].upper() + FIELDERS[p][1:]) for p in FIELDERS]),
+    ]
+
+
+def _glossary_abbr(abbr: str) -> str:
+    """Abreviatura en el idioma elegido (RO / GO, BR / SB, CE / PR...)."""
+    if abbr in i18n.ES_CODES or abbr in i18n.EN_CODES:
+        return i18n.code(abbr)
+    return i18n.play_text(abbr)
+
+
+def glossary_file_name() -> str:
+    return f"glosario_jugadas_{i18n.language()}.pdf"
+
+
+def export_glossary(path: str | Path) -> Path:
+    """PDF (carta vertical) con el glosario de las jugadas: abreviatura en el
+    idioma elegido y descripción en español."""
+    path = Path(path)
+    writer = QPdfWriter(str(path))
+    writer.setResolution(RESOLUTION)
+    writer.setTitle("Glosario de jugadas")
+    writer.setCreator(APP_NAME)
+    writer.setPageLayout(QPageLayout(
+        QPageSize(QPageSize.PageSizeId.Letter),
+        QPageLayout.Orientation.Portrait,
+        QMarginsF(MARGIN_MM, MARGIN_MM, MARGIN_MM, MARGIN_MM),
+        QPageLayout.Unit.Millimeter,
+    ))
+    painter = QPainter(writer)
+    try:
+        area = QRectF(writer.pageLayout().paintRectPixels(RESOLUTION))
+        area.moveTo(0, 0)
+        _draw_glossary(painter, area, datetime.now())
+    finally:
+        painter.end()
+    return path
+
+
+GLOSSARY_ROW_H = 17.0
+GLOSSARY_ABBR_W = 46.0
+GLOSSARY_GAP = 18.0  # entre las dos columnas
+GLOSSARY_FONT = 8.5     # descripción
+GLOSSARY_LANGUAGES = {i18n.ES: "español", i18n.EN: "inglés"}
+
+
+def _draw_glossary(painter: QPainter, area: QRectF, printed_at: datetime) -> None:
+    left = Qt.AlignmentFlag.AlignLeft
+    y = _draw_page_header(painter, QRectF(area.left(), area.top(), area.width(), 16)) + 10
+    _text(painter, QRectF(area.left(), y, area.width(), 24), "Glosario de jugadas", 16, True,
+          align=left)
+    y += 26
+    _text(painter, QRectF(area.left(), y, area.width(), 14),
+          f"Abreviaturas en {GLOSSARY_LANGUAGES[i18n.language()]}", 9, color=MUTED, align=left)
+    y += 24
+    # Resultados del bateador a la izquierda; anotaciones y posiciones a la derecha.
+    sections = _glossary_sections()
+    col_w = (area.width() - GLOSSARY_GAP) / 2
+    for i, column in enumerate((sections[:4], sections[4:])):
+        x = area.left() + i * (col_w + GLOSSARY_GAP)
+        cy = y
+        for caption, rows in column:
+            cy = _draw_glossary_section(painter, QRectF(x, cy, col_w, 0), caption, rows) + 12
+    footer_h = 18
+    _draw_footer(painter, QRectF(area.left(), area.bottom() - footer_h, area.width(), footer_h),
+                 printed_at, spanish=True)
+
+
+def _draw_glossary_section(painter: QPainter, rect: QRectF, caption: str,
+                           rows: list[tuple[str, str]]) -> float:
+    """Título de la sección y un renglón por abreviatura. Regresa la ``y`` final."""
+    left = Qt.AlignmentFlag.AlignLeft
+    y = rect.top()
+    band = QRectF(rect.left(), y, rect.width(), GLOSSARY_ROW_H + 1)
+    _cell_rect(painter, band, HEADER_BG)
+    _text(painter, band.adjusted(6, 0, -6, 0), caption, 10, True, align=left)
+    y = band.bottom()
+    font = _font(GLOSSARY_FONT)
+    wrap = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+               | Qt.TextFlag.TextWordWrap)
+    text_w = rect.width() - GLOSSARY_ABBR_W - 6
+    for abbr, description in rows:
+        text = i18n.play_text(description)  # ejemplos: BR2·3 / SB2·3
+        # Las descripciones largas pasan a un 2º renglón (la fila crece).
+        painter.setFont(font)  # se mide con el painter: la resolución del PDF
+        needed = painter.boundingRect(QRectF(0, 0, text_w, 1000), wrap, text).height()
+        row = QRectF(rect.left(), y, rect.width(), max(GLOSSARY_ROW_H, needed + 5))
+        _cell_rect(painter, row)
+        _text(painter, QRectF(row.left() + 6, y, GLOSSARY_ABBR_W - 6, row.height()),
+              _glossary_abbr(abbr), 9, True, align=left)
+        painter.setFont(font)
+        painter.setPen(INK)
+        painter.drawText(QRectF(row.left() + GLOSSARY_ABBR_W, y, text_w, row.height()), wrap, text)
+        y = row.bottom()
+    return y

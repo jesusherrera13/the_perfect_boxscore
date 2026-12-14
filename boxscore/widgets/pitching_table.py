@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from boxscore import i18n
 from boxscore.ejp_api import RosterPlayer
 from boxscore.models import INNINGS, Pitcher, PitcherLine, TeamGame
 from boxscore.scorecard import pitcher_er, pitching_lines, pitching_totals
@@ -35,7 +36,7 @@ RELIEF_ARROW = "↳"
 OUTS_OPTIONS = ["0 outs", "1 out", "2 outs"]
 # (encabezado, atributo, tooltip); los capturados a mano van en INPUTS.
 COLUMNS = [
-    ("IN", "ip", "Entradas lanzadas (5.1 = 5 entradas y 1 out)"),
+    ("IP", "ip", "Entradas lanzadas (5.1 = 5 entradas y 1 out)"),
     ("H", "h", "Hits recibidos"),
     ("1B", "singles", "Sencillos recibidos"),
     ("2B", "doubles", "Dobles recibidos"),
@@ -62,7 +63,9 @@ REMOVE_COLOR = "#ff8a80"
 
 def placeholder(index: int) -> str:
     """Nombre provisional: 'Abridor' o 'Relevista N (provisional)'."""
-    return "Abridor" if index == 0 else f"Relevista {index} (provisional)"
+    if index == 0:
+        return i18n.tr("Abridor")
+    return f"{i18n.tr('Relevista')} {index} ({i18n.tr('provisional')})"
 
 
 class PitchingPanel(QWidget):
@@ -79,9 +82,7 @@ class PitchingPanel(QWidget):
         self.lines: list[PitcherLine] = []
         self.table = QTableWidget(objectName="pitchingTable")
         self.table.setColumnCount(COL_REMOVE + 1)
-        self.table.setHorizontalHeaderLabels(["#", "Lanzador"] + [h for h, _, _ in COLUMNS] + [""])
-        for col, (_, _, tip) in enumerate(COLUMNS, start=FIRST_STAT_COL):
-            self.table.horizontalHeaderItem(col).setToolTip(tip)
+        self._set_headers()
         self.table.verticalHeader().hide()
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -96,9 +97,10 @@ class PitchingPanel(QWidget):
             self.table.setColumnWidth(col, INPUT_COL_WIDTH if attr in INPUTS else STAT_COL_WIDTH)
         self.table.setColumnWidth(COL_REMOVE, 34)
 
-        self.add_button = QPushButton("Agregar relevista", objectName="addRelieverButton")
+        self.add_button = i18n.bind(QPushButton(objectName="addRelieverButton"), "Agregar relevista")
         self.add_button.setIcon(make_icon("swap", "#7ee2a8"))
-        self.add_button.setToolTip("El relevista lanza desde la entrada y los outs que indiques")
+        i18n.bind(self.add_button, "El relevista lanza desde la entrada y los outs que indiques",
+                  "setToolTip")
         self.add_button.clicked.connect(self.add_reliever)
         self.note = QLabel(objectName="pitchingNote")
         self.note.setWordWrap(True)
@@ -114,6 +116,19 @@ class PitchingPanel(QWidget):
         layout.addWidget(self.note)
         layout.addStretch(1)
         self.rebuild()
+        self._opponent_name = ""
+        i18n.hub.changed.connect(self._on_language_changed)
+
+    def _set_headers(self) -> None:
+        self.table.setHorizontalHeaderLabels(
+            ["#", i18n.tr("Lanzador")] + [i18n.code(h) for h, _, _ in COLUMNS] + [""])
+        for col, (_, _, tip) in enumerate(COLUMNS, start=FIRST_STAT_COL):
+            self.table.horizontalHeaderItem(col).setToolTip(i18n.tr(tip))
+
+    def _on_language_changed(self, *_) -> None:
+        self._set_headers()
+        self.rebuild()
+        self.set_opponent_name(self._opponent_name)
 
     # ------------------------------------------------------------------ datos
     @property
@@ -126,10 +141,19 @@ class PitchingPanel(QWidget):
             self.rebuild()
 
     def set_opponent_name(self, name: str) -> None:
-        self.note.setText(
-            f"H, 1B, 2B, 3B, HR, R, K, BB, HBP e IN salen de los turnos de "
-            f"{name or 'el equipo contrario'} en el scorecard. "
-            "ER es igual a R mientras no la corrijas.")
+        self._opponent_name = name
+        c = i18n.code
+        computed = ", ".join(c(h) for h in ("H", "1B", "2B", "3B", "HR", "R", "K", "BB", "HBP"))
+        if i18n.language() == i18n.EN:
+            self.note.setText(
+                f"{computed} and {c('IP')} come from the at bats of "
+                f"{name or 'the other team'} in the scorecard. "
+                f"{c('ER')} equals {c('R')} until you correct it.")
+        else:
+            self.note.setText(
+                f"{computed} y {c('IP')} salen de los turnos de "
+                f"{name or 'el equipo contrario'} en el scorecard. "
+                f"{c('ER')} es igual a {c('R')} mientras no la corrijas.")
 
     def add_reliever(self) -> None:
         last = self.pitchers[-1] if self.pitchers else None
@@ -163,7 +187,7 @@ class PitchingPanel(QWidget):
             self._build_row(row, pitcher)
         total_row = len(self.pitchers)
         self.table.setSpan(total_row, COL_ORDER, 1, 2)
-        item = QTableWidgetItem("Totales")
+        item = QTableWidgetItem(i18n.tr("Totales"))
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         item.setFont(self._bold())
         self.table.setItem(total_row, COL_ORDER, item)
@@ -224,7 +248,7 @@ class PitchingPanel(QWidget):
             inning.setCurrentIndex(min(max((pitcher.entered_inning or 1) - 1, 0), INNINGS - 1))
             inning.currentIndexChanged.connect(lambda i, p=pitcher: self._set_entry(p, inning=i + 1))
             outs = QComboBox(objectName="enteredOuts")
-            outs.addItems(OUTS_OPTIONS)
+            outs.addItems([i18n.tr(o) for o in OUTS_OPTIONS])
             outs.setToolTip("Outs que había en la entrada cuando entró")
             outs.setCurrentIndex(min(max(pitcher.entered_outs, 0), 2))
             outs.currentIndexChanged.connect(lambda i, p=pitcher: self._set_entry(p, outs=i))

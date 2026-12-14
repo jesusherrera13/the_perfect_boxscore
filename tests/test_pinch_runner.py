@@ -129,7 +129,8 @@ def app():
 
 def press(editor, text):
     for btn in editor.window().findChildren(QPushButton):
-        if btn.text() == text and btn.isVisible() and btn.isEnabled():
+        if ((btn.text() == text or btn.property("code") == text)  # "GO" aunque diga "RO"
+                and btn.isVisible() and btn.isEnabled()):
             btn.click()
             return
     raise AssertionError(f"botón {text!r} no disponible")
@@ -155,7 +156,7 @@ def test_assign_from_editor_cells_and_undo(app):
     jacob_row = next(r for r, (_, _, b) in enumerate(rows) if b is jacob)
     ramon_row = next(r for r, (_, _, b) in enumerate(rows) if b is ramon)
     assert table.item(jacob_row, FIRST_INNING_COL).text() == "1B\nCE"
-    assert table.item(ramon_row, FIRST_INNING_COL).text() == "CE\nSB2"
+    assert table.item(ramon_row, FIRST_INNING_COL).text() == "CE\nBR2"  # SB (bases robadas) en español
     # Clic en la casilla del corredor: abre la jugada del bateador.
     table.set_current(team.lineup[1][0], 1)
     table._on_cell_clicked(ramon_row, FIRST_INNING_COL)

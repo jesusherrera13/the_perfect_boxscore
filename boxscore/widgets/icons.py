@@ -164,6 +164,18 @@ def _pdf_scorecard(p: QPainter, color: QColor) -> None:
         p.drawLine(QPointF(x, 22), QPointF(x, 50))
 
 
+def _glossary(p: QPainter, color: QColor) -> None:
+    """Glosario: hoja con una lista (viñeta y renglón por abreviatura)."""
+    _page(p, color)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    for y in (28, 37, 46):
+        p.drawRect(QRectF(19, y - 3, 6, 6))
+    p.setPen(QPen(color, 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    for y in (28, 37, 46):
+        p.drawLine(QPointF(30, y), QPointF(45, y))
+
+
 def _board(p: QPainter, color: QColor, rect: QRectF) -> None:
     """Contorno de la ventana del marcador."""
     p.setPen(QPen(color, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
@@ -214,6 +226,7 @@ _DRAW = {
     "new_game": _new_game,
     "pdf_scoreboard": _pdf_scoreboard,
     "pdf_scorecard": _pdf_scorecard,
+    "glossary": _glossary,
     "obs_score": _obs_score,
     "obs_linescore": _obs_linescore,
     "obs_slim": _obs_slim,

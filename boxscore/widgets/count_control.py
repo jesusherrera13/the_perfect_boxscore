@@ -6,6 +6,8 @@ from PySide6.QtCore import QPointF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
+from boxscore import i18n
+
 EMPTY_COLOR = QColor("#7d8794")
 DISABLED_COLOR = QColor("#4a5563")
 DIAMETER, GAP = 16, 5  # px; outs y marcador
@@ -81,11 +83,11 @@ class CountControl(QWidget):
                  parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("countControl")
-        self.setToolTip(tip)
+        i18n.bind(self, tip, "setToolTip")
         self._value = 0
         self._maximum = maximum
 
-        self.caption = QLabel(caption, objectName="countCaption")
+        self.caption = i18n.bind(QLabel(objectName="countCaption"), caption)
         self.circles = Circles(maximum, color, clickable=True, diameter=COUNT_DIAMETER)
         self.circles.clicked.connect(self.setValue)
 
@@ -132,7 +134,7 @@ class OutsDisplay(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("countControl")
-        self.caption = QLabel("Outs", objectName="playOuts")
+        self.caption = i18n.bind(QLabel(objectName="playOuts"), "Outs")
         self.circles = Circles(3, OUT_COLOR, diameter=COUNT_DIAMETER)  # como bolas / strikes
         self._has_outs = True
         self._hidden = False  # ocultos a la fuerza (vista compacta de la principal)

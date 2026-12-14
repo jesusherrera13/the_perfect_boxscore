@@ -176,3 +176,62 @@ def test_scoreboard_pdf_has_no_inning_cells(app, tmp_path, monkeypatch):
     assert page_count(path) == 2 and calls == []
     pdf_export.export_pdf(tmp_path / "card.pdf", away, home)
     assert calls  # el Scorecard sí dibuja las casillas por entrada
+
+
+def test_glossary_abbreviations_follow_language_descriptions_in_spanish(app, tmp_path,
+                                                                       monkeypatch):
+    """Glosario: la abreviatura en el idioma elegido; la descripción, en español."""
+    from PySide6.QtGui import QPainter
+    from PySide6.QtPdf import QPdfDocument
+
+    from boxscore import i18n, pdf_export
+
+    drawn = []
+    original_text, original_draw = pdf_export._text, QPainter.drawText
+    monkeypatch.setattr(pdf_export, "_text",
+                        lambda p, r, text, *a, **k: (drawn.append(text), original_text(p, r, text, *a, **k)))
+    monkeypatch.setattr(QPainter, "drawText",
+                        lambda self, *a: (drawn.append(a[-1]) if isinstance(a[-1], str) else None,
+                                          original_draw(self, *a))[1])
+
+    def page(lang):
+        drawn.clear()
+        i18n.set_language(lang)
+        path = pdf_export.export_glossary(tmp_path / pdf_export.glossary_file_name())
+        doc = QPdfDocument()
+        doc.load(str(path))
+        assert doc.pageCount() == 1
+        return path.name, set(drawn)
+
+    try:
+        name, es = page(i18n.ES)
+        assert name == "glosario_jugadas_es.pdf"
+        assert {"RO", "BBI", "BR", "QB", "CP", "BO②", "Rodado (rola) para out"} <= es
+        assert any("BR2·3" in t for t in es) and "Abreviaturas en español" in es
+        name, en = page(i18n.EN)
+        assert name == "glosario_jugadas_en.pdf"
+        assert {"GO", "IBB", "SB", "LOB", "RBI", "TU", "PR", "FC②"} <= en
+        assert "Rodado (rola) para out" in en and "Ground out" not in en  # en español
+        assert any("SB2·3" in t for t in en) and "Abreviaturas en inglés" in en
+        assert any(t.startswith("Impreso el") for t in en)
+    finally:
+        i18n.set_language(i18n.ES)
+
+
+def test_glossary_button_opens_preview_and_saves(app, tmp_path, monkeypatch):
+    target = tmp_path / "glosario.pdf"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        lambda *_: (str(target), ""))
+    w = MainWindow()
+    h = w.header
+    assert h.glossary_button.text() == "" and h.glossary_button.toolTip().startswith("Glosario")
+    # En el grupo de los PDF, después de Scorecard.
+    bar = h._buttons
+    assert bar.indexOf(h.glossary_button) == bar.indexOf(h.pdf_scorecard_button) + 1
+    h.glossary_button.click()
+    preview = w.pdf_preview
+    assert preview is not None and preview.document.pageCount() == 1
+    assert preview.pdf_path.name.startswith("glosario_jugadas_")
+    preview.save_button.click()
+    assert target.read_bytes() == preview.pdf_path.read_bytes()
+    w.close()

@@ -33,10 +33,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from boxscore import i18n
 from boxscore.app_info import APP_NAME, APP_VERSION, DEFAULT_LOGIN_USER, SITE_URL, build_text
 from boxscore.ejp_api import ApiError, EjpClient, GameDetail
 from boxscore.ejp_sync import game_team, lineup_problems, scorecard_payload
-from boxscore.pdf_export import default_file_name, export_pdf
+from boxscore.models import TeamGame
+from boxscore.pdf_export import default_file_name, export_glossary, export_pdf, glossary_file_name
 from boxscore.scorecard import game_situation, pending_cell
 from boxscore.rosters import FILE_NAME as ROSTERS_FILE, RosterStore
 from boxscore.storage import GameStorage, SavedGame, current_cell
@@ -167,9 +169,19 @@ class MainWindow(QMainWindow):
         self.columns = columns
         columns.setSpacing(12)
         columns.addWidget(self.scorecard)
+        # Botones de la jugada (Anterior · Siguiente · Limpiar · Deshacer · Rehacer)
+        # del equipo de la pestaña activa, encima de la captura.
+        self.play_bar_stack = QStackedWidget(objectName="editorStack")
+        self.tabs.currentChanged.connect(self.play_bar_stack.setCurrentIndex)
         self.right_column = QVBoxLayout()
-        # La captura empieza a la altura de la tabla de jugadores (_align_editor).
+        self.right_column.setSpacing(0)
+        # Los botones van en la fila de Subir · Bajar y la captura empieza a la
+        # altura de la tabla de jugadores (_align_editor).
+        self._play_bar_offset = QSpacerItem(0, 0, QSizePolicy.Policy.Minimum,
+                                            QSizePolicy.Policy.Fixed)
         self._editor_offset = QSpacerItem(0, 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.right_column.addItem(self._play_bar_offset)
+        self.right_column.addWidget(self.play_bar_stack)
         self.right_column.addItem(self._editor_offset)
         self.right_column.addWidget(self.editor_stack)
         self.right_column.addStretch(1)
@@ -193,10 +205,15 @@ class MainWindow(QMainWindow):
         table = panel.table
         if not table.isVisible():
             return
-        offset = max(table.mapTo(self.scorecard, QPoint(0, 0)).y(), 0)
-        if self._editor_offset.sizeHint().height() != offset:
-            self._editor_offset.changeSize(0, offset, QSizePolicy.Policy.Minimum,
-                                           QSizePolicy.Policy.Fixed)
+        bar = max(panel.remove_button.mapTo(self.scorecard, QPoint(0, 0)).y(), 0)
+        top = max(table.mapTo(self.scorecard, QPoint(0, 0)).y(), 0)
+        below_bar = max(top - bar - self.play_bar_stack.sizeHint().height(), 0)
+        changed = False
+        for spacer, height in ((self._play_bar_offset, bar), (self._editor_offset, below_bar)):
+            if spacer.sizeHint().height() != height:
+                spacer.changeSize(0, height, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+                changed = True
+        if changed:
             self.right_column.invalidate()
 
     def about_text(self) -> str:
@@ -221,6 +238,7 @@ class MainWindow(QMainWindow):
         self.away = saved.away
         self.home = saved.home
         self._game_ref = (saved.tournament_id, saved.game_id)
+        i18n.set_language(saved.language)  # antes de armar los widgets
 
         if self.header is not None:  # "Nuevo juego": se reemplaza el de antes
             self.rows_layout.removeWidget(self.header)
@@ -245,14 +263,20 @@ class MainWindow(QMainWindow):
             old = self.editor_stack.widget(0)
             self.editor_stack.removeWidget(old)
             old.deleteLater()
+        while self.play_bar_stack.count():  # los botones del partido anterior
+            old = self.play_bar_stack.widget(0)
+            self.play_bar_stack.removeWidget(old)
+            old.deleteLater()
         self.editor_stack.addWidget(self.away_panel.editor)
         self.editor_stack.addWidget(self.home_panel.editor)
         self.header.team_name_changed.connect(self._update_tab_titles)
+        self.header.language_changed.connect(self.set_language)
         self.header.new_game_requested.connect(self._confirm_new_game)
         self.header.scoreboard_requested.connect(self.show_scoreboard)
         if self.scoreboard is not None:  # el botón del modo abierto sigue marcado
             self.header.obs_buttons[self.scoreboard.mode].setChecked(True)
         self.header.pdf_requested.connect(self.show_pdf_preview)
+        self.header.glossary_requested.connect(self.show_glossary_preview)
         self.header.team_name_changed.connect(lambda *_: self._refresh_editors())
         self.header.team_name_changed.connect(lambda *_: self._apply_rosters())
         self._update_tab_titles(self.away.name, self.home.name)
@@ -273,6 +297,10 @@ class MainWindow(QMainWindow):
         self.header.errors_changed.connect(self._refresh_header)
         # Vista compacta / completa (los dos equipos van sincronizados).
         self.away_panel.slim_button.toggled.connect(self._set_compact)
+        # Un solo botón para los dos, enseguida de "Nuevo juego" (el del local se
+        # sincroniza con el del visitante).
+        self.header.add_view_button(self.away_panel.take_slim_button())
+        self.home_panel.take_slim_button().hide()
 
         self._restore(saved)
         self._set_compact(self.away_table.slim)  # tras "Nuevo juego" vuelve a la del panel
@@ -488,7 +516,40 @@ class MainWindow(QMainWindow):
         self._save_timer.stop()
         if self.storage is not None:
             self.storage.clear()
-        self._build(SavedGame())
+        lang = i18n.language()  # el juego nuevo sigue en el idioma elegido
+        self._build(SavedGame(away=TeamGame(name=self._default_name("away", lang)),
+                              home=TeamGame(name=self._default_name("home", lang)),
+                              language=lang))
+
+    # ------------------------------------------------------------------ idioma
+    @staticmethod
+    def _default_name(key: str, lang: str) -> str:
+        """Nombre del equipo en un juego nuevo: VISITANTE / LOCAL (AWAY / HOME)."""
+        text = "VISITANTE" if key == "away" else "LOCAL"
+        return i18n.EN_TEXTS[text] if lang == i18n.EN else text
+
+    def set_language(self, lang: str) -> None:
+        """Cambia el idioma de las etiquetas y de la nomenclatura de las
+        estadísticas (las jugadas guardadas no cambian)."""
+        old = i18n.language()
+        i18n.set_language(lang)
+        lang = i18n.language()
+        self.header.set_language(lang)
+        if lang == old:
+            return
+        # Los nombres por omisión (VISITANTE / LOCAL) también se traducen.
+        # Se cambian tal cual (en mayúsculas, sin capitalizar como al escribirlos).
+        renamed = False
+        for key, team in (("away", self.away), ("home", self.home)):
+            if team.name.casefold() == self._default_name(key, old).casefold():
+                team.name = self._default_name(key, lang)
+                self.header.rows[key]["name"].setText(team.name)
+                renamed = True
+        if renamed:
+            self.header.team_name_changed.emit(self.away.name, self.home.name)
+        self._refresh_header()
+        self._refresh_editors()
+        self._schedule_save()
 
     # ------------------------------------------------------------ persistencia
     def _restore(self, saved: SavedGame) -> None:
@@ -514,7 +575,7 @@ class MainWindow(QMainWindow):
             current[key] = current_cell(table.team, cur[0], cur[2]) if cur else None
         return SavedGame(away=self.away, home=self.home, current=current,
                          tab=self.tabs.currentIndex(), tournament_id=self._game_ref[0],
-                         game_id=self._game_ref[1])
+                         game_id=self._game_ref[1], language=i18n.language())
 
     def _schedule_save(self, *_) -> None:
         self._save_timer.start()
@@ -775,6 +836,47 @@ class MainWindow(QMainWindow):
         preview.raise_()
         preview.activateWindow()
 
+    def show_glossary_preview(self) -> None:
+        """Vista previa del PDF del glosario de las jugadas (abreviaturas en el
+        idioma elegido, descripción en español); desde ahí se guarda."""
+        path = Path(self._preview_dir.name) / glossary_file_name()
+        if self.pdf_preview is not None:
+            self.pdf_preview.close()
+        try:
+            export_glossary(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "Vista previa", f"No se pudo generar el PDF:\n{exc}")
+            return
+        preview = PdfPreviewWindow(path, "Glosario de jugadas",
+                                   lambda: self.save_glossary(path), self)
+        preview.destroyed.connect(
+            lambda *_: setattr(self, "pdf_preview", None) if self.pdf_preview is preview else None)
+        self.pdf_preview = preview
+        preview.show()
+        preview.raise_()
+        preview.activateWindow()
+
+    def save_glossary(self, source: Path) -> None:
+        """Pide dónde guardar el glosario (el PDF de la vista previa) y lo copia."""
+        folder = self._pdf_dir or QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DocumentsLocation
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Guardar glosario en PDF", str(Path(folder) / source.name), "PDF (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        try:
+            shutil.copyfile(source, path)
+        except OSError as exc:
+            QMessageBox.warning(self, "Guardar PDF", f"No se pudo guardar el PDF:\n{exc}")
+            return
+        self._pdf_dir = str(Path(path).parent)
+        self.statusBar().showMessage(f"PDF guardado en {path}", 8000)
+        if self.pdf_preview is not None:
+            self.pdf_preview.mark_saved(path)
+
     def export_pdf(self, innings: bool = True, source: Path | None = None,
                    open_after: bool = True) -> None:
         """Pide dónde guardar y guarda el PDF (y lo abre si ``open_after``).
@@ -867,7 +969,9 @@ class MainWindow(QMainWindow):
         else:
             for i, panel in enumerate(panels):
                 self.editor_stack.insertWidget(i, panel.editor)
+                self.play_bar_stack.insertWidget(i, panel.play_buttons)
             self.editor_stack.setCurrentIndex(self.tabs.currentIndex())
+            self.play_bar_stack.setCurrentIndex(self.tabs.currentIndex())
         changed = compact != self.compact
         self.compact = compact
         self._refresh_editor_visibility()
@@ -896,7 +1000,9 @@ class MainWindow(QMainWindow):
 
     def _refresh_editor_visibility(self) -> None:
         """La captura de la jugada solo se ve en la vista completa de Bateadores."""
-        self.editor_stack.setVisible(not self.compact and self.scorecard.view != PITCHING_VIEW)
+        full = not self.compact and self.scorecard.view != PITCHING_VIEW
+        self.editor_stack.setVisible(full)
+        self.play_bar_stack.setVisible(full)
 
     def _refresh_header(self, *_) -> None:
         """R/H/E de cada equipo, entrada, bases y cuenta en el recuadro de datos."""
@@ -907,11 +1013,11 @@ class MainWindow(QMainWindow):
             totals[key] = (line.runs, line.hits, team.errors)
         sit = game_situation(self.away, self.away_table.states, self.home, self.home_table.states)
         if sit is None:
-            self.header.show_game(totals, "Final", frozenset(), 0, 0, 0)
+            self.header.show_game(totals, i18n.tr("Final"), frozenset(), 0, 0, 0)
             return
         arrow = "▲" if sit.batting == "away" else "▼"
         editor = (self.away_panel if sit.batting == "away" else self.home_panel).editor
-        self.header.show_game(totals, f"{arrow} {sit.inning}ª", sit.bases,
+        self.header.show_game(totals, f"{arrow} {i18n.inning(sit.inning)}", sit.bases,
                               editor.balls_count.value(), editor.strikes_count.value(), sit.outs)
 
     def _game_outs(self) -> int:

@@ -11,6 +11,7 @@ from __future__ import annotations
 from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import QLabel, QStackedWidget, QTabBar, QVBoxLayout, QWidget
 
+from boxscore import i18n
 from boxscore.models import TeamGame
 from boxscore.widgets.lineup_table import LineupPanel
 from boxscore.widgets.pitching_table import PitchingPanel
@@ -47,8 +48,8 @@ class ScorecardWindow(QWidget):
         self.view_tabs = QTabBar(objectName="viewTabs")
         self.view_tabs.setDrawBase(False)
         self.view_tabs.setExpanding(False)
-        self.view_tabs.addTab("Bateadores")
-        self.view_tabs.addTab("Lanzadores")
+        self.view_tabs.addTab("")
+        self.view_tabs.addTab("")
         self.pitcher_count = QLabel("1", objectName="tabCount")
         self.pitcher_count.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.view_tabs.setTabButton(PITCHING_VIEW, QTabBar.ButtonPosition.RightSide,
@@ -68,6 +69,9 @@ class ScorecardWindow(QWidget):
         layout.addWidget(self.stack, 1)
         layout.addWidget(self.pitching_stack, 1)
         self.teams: tuple[TeamGame, TeamGame] | None = None
+        self._names = ("", "")
+        self._retranslate()
+        i18n.hub.changed.connect(self._retranslate)
 
     @property
     def view(self) -> int:
@@ -144,10 +148,18 @@ class ScorecardWindow(QWidget):
             widget = widget.parentWidget()
         window.resize(window.minimumSizeHint().width(), window.height())
 
+    def _retranslate(self, *_) -> None:
+        for i, text in enumerate(("Bateadores", "Lanzadores")):
+            self.view_tabs.setTabText(i, i18n.tr(text))
+        self.set_team_names(*self._names)
+
     def set_team_names(self, away: str, home: str) -> None:
-        self.tabs.setTabText(0, away or "VISITANTE")
-        self.tabs.setTabText(1, home or "LOCAL")
+        self._names = (away, home)
+        away = away or i18n.tr("VISITANTE")
+        home = home or i18n.tr("LOCAL")
+        self.tabs.setTabText(0, away)
+        self.tabs.setTabText(1, home)
         # La nota de cada equipo nombra al contrario (de sus turnos salen los números).
-        for i, other in ((0, home or "LOCAL"), (1, away or "VISITANTE")):
+        for i, other in ((0, home), (1, away)):
             if i < self.pitching_stack.count():
                 self.pitching_stack.widget(i).set_opponent_name(other)

@@ -18,7 +18,8 @@ def app():
 
 def press(editor, text):
     for btn in editor.window().findChildren(QPushButton):
-        if btn.text() == text and btn.isVisible() and btn.isEnabled():
+        if ((btn.text() == text or btn.property("code") == text)  # "GO" aunque diga "RO"
+                and btn.isVisible() and btn.isEnabled()):
             btn.click()
             return
     raise AssertionError(f"botón {text!r} no disponible")
@@ -340,7 +341,61 @@ def test_compact_view_button_text_sync_and_fit(app, tmp_path):
     assert "compacta" in away.slim_button.toolTip() and not home.table.slim
     # Completa: la cuenta va en su propia fila, entre la barra y el scorecard.
     top = lambda widget: widget.mapTo(away, widget.rect().topLeft()).y()
-    assert top(ed.clear_button) < top(ed.balls_count) < away.table.geometry().top()
+    assert top(away.up_button) < top(ed.balls_count) < away.table.geometry().top()
+    w.close()
+
+
+def test_play_buttons_over_the_editor_in_the_move_buttons_row(app, tmp_path):
+    """Anterior · Siguiente · Limpiar · Deshacer · Rehacer van en la fila de
+    Subir · Bajar · Sustituto · Quitar, encima de la captura (en las dos vistas)."""
+    w = MainWindow(GameStorage(tmp_path / "partido.json"))
+    w.resize(1700, 900)
+    w.show()
+    panel, ed = w.away_panel, w.away_panel.editor
+    w.away_table.set_current(w.away.lineup[0][0], 1)
+
+    def settle():
+        for _ in range(5):
+            app.processEvents()
+
+    def pos(widget):
+        return widget.mapTo(w, widget.rect().topLeft())
+
+    row = panel.play_buttons.layout()
+    assert [row.itemAt(i).widget() for i in range(row.count())] == [
+        ed.prev_button, ed.next_button, ed.clear_button, ed.undo_button, ed.redo_button]
+    for compact in (False, True):
+        if compact:
+            panel.slim_button.click()
+        settle()
+        assert pos(ed.prev_button).y() == pos(panel.up_button).y()      # misma fila
+        assert pos(ed.prev_button).x() == pos(ed).x()                   # encima de la captura
+        assert pos(panel.remove_button).x() < pos(ed.prev_button).x()
+    w.close()
+
+
+def test_compact_view_button_follows_new_game_button(app, tmp_path):
+    """Un solo botón de vista, en la barra de los datos del juego, enseguida de
+    "Nuevo juego"; ya no está en la barra de cada equipo."""
+    w = MainWindow(GameStorage(tmp_path / "partido.json"))
+    w.show()
+
+    def widgets():
+        bar = w.header._buttons
+        return [bar.itemAt(i).widget() for i in range(bar.count()) if bar.itemAt(i).widget()]
+
+    toggle = w.away_panel.slim_button
+    items = widgets()
+    assert items.index(toggle) == items.index(w.header.new_game_button) + 2  # tras el separador
+    assert toggle.isVisible() and not w.home_panel.slim_button.isVisible()
+    assert w.away_panel._bar.indexOf(toggle) == -1
+    toggle.click()
+    assert w.compact and w.home_table.slim and toggle.isVisible()
+    toggle.click()
+    assert not w.compact and not w.home_table.slim
+    w.new_game()  # el partido nuevo vuelve a ponerlo en su lugar
+    assert w.away_panel.slim_button in widgets() and not w.away_panel.slim_button.isHidden()
+    assert w.home_panel.slim_button.isHidden()
     w.close()
 
 

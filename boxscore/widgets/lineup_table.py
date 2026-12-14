@@ -33,6 +33,7 @@ from shiboken6 import isValid
 
 from boxscore.ejp_api import RosterPlayer
 from boxscore.widgets.uppercase import cap_name
+from boxscore import i18n
 from boxscore.models import (
     BASE_NAMES,
     INNINGS,
@@ -215,6 +216,13 @@ class LineupTable(QTableWidget):
 
         self.rebuild()
         self._fit_width()
+        i18n.hub.changed.connect(self._on_language_changed)
+
+    def _on_language_changed(self, *_) -> None:
+        """Encabezados, Totales / LOB y anotación de las casillas en el idioma nuevo."""
+        self.rebuild()
+        if self.slim:
+            self._apply_slim()
 
     # ------------------------------------------------------------ construcción
     def _rows(self) -> list[tuple[int, int, Batter]]:
@@ -229,8 +237,10 @@ class LineupTable(QTableWidget):
         n = self.team.n_columns
         self.setColumnCount(FIRST_INNING_COL + n)
         self.setHorizontalHeaderLabels(
-            ["Jugador", "Pos"] + [h for h, _ in STATS]
+            [i18n.tr("Jugador"), i18n.tr("Pos")] + [i18n.code(h) for h, _ in STATS]
             + [self.team.column_label(c) for c in range(1, n + 1)])
+        for i, (h, _) in enumerate(STATS):
+            self.horizontalHeaderItem(FIRST_STAT_COL + i).setToolTip(i18n.stat_name(h))
         header = self.horizontalHeader()
         for c in range(1, n + 1):
             col = FIRST_INNING_COL + c - 1
@@ -262,7 +272,8 @@ class LineupTable(QTableWidget):
         is_sub = sub_idx > 0
         batter.name = cap_name(batter.name)  # partidos guardados en mayúsculas
         name = QLineEdit(batter.name)
-        name.setPlaceholderText("Sustituto" if is_sub else f"Bateador {slot_idx + 1}")
+        name.setPlaceholderText(i18n.tr("Sustituto") if is_sub
+                                else f"{i18n.tr('Bateador')} {slot_idx + 1}")
         name.textChanged.connect(lambda text, b=batter: self._on_name_changed(b, text))
         # Se capitaliza al salir del campo (o con Enter), no mientras se escribe.
         name.editingFinished.connect(
@@ -412,7 +423,7 @@ class LineupTable(QTableWidget):
     def _build_summary_rows(self, first: int) -> None:
         bold = QFont()
         bold.setBold(True)
-        for row, caption in ((first, "Totales"), (first + 1, "LOB")):
+        for row, caption in ((first, i18n.tr("Totales")), (first + 1, i18n.code("LOB"))):
             for col in range(self.columnCount()):
                 item = QTableWidgetItem()
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -642,13 +653,13 @@ class LineupTable(QTableWidget):
                 detail = (f"Corredor emergente por {hitter.name or f'Bateador {slot + 1}'} "
                           f"(entró en {BASE_NAMES[play.pinch_base]}) · {detail}")
         elif state == CELL_NEXT_INNING:
-            text = f"→ {self.states[inning - 1].inning + 1}ª"
+            text = f"→ {i18n.inning(self.states[inning - 1].inning + 1)}"
 
         is_current = self._is_current(batter, inning)
         if is_current:
             style = "current"
         bg, fg = COLORS[style]
-        item.setText(text)
+        item.setText(i18n.play_text(text))
         if style in (CELL_SKIPPED, CELL_INACTIVE):
             # Rayado diagonal: casilla que no se usa.
             item.setBackground(QBrush(QColor("#2f3843"), Qt.BrushStyle.BDiagPattern))
@@ -991,6 +1002,9 @@ class LineupTable(QTableWidget):
         QTimer.singleShot(0, self.play_changed)
 
 
+PLAY_GAP = 12  # px mínimos entre Quitar y los botones de la jugada
+
+
 class LineupPanel(QWidget):
     """Captura de jugada + barra de acciones + scorecard del lineup."""
 
@@ -1041,8 +1055,8 @@ class LineupPanel(QWidget):
         self.add_button.clicked.connect(self.table.add_sub_to_selected)
         self.remove_button.clicked.connect(self.table.remove_selected)
 
-        # Barra, alineada a la izquierda: Limpiar · Deshacer · Rehacer · Anterior ·
-        # Siguiente · Vista compacta · Subir · Bajar · Sustituto (entra/sale) · Quitar
+        # Barra: Vista compacta · Subir · Bajar · Sustituto (entra/sale) · Quitar y,
+        # encima de la captura, Anterior · Siguiente · Limpiar · Deshacer · Rehacer.
         # Los botones de la jugada y ◀ ▶ van en sus propios widgets.
         self.embed_editor = embed_editor
         ed = self.editor
@@ -1050,8 +1064,8 @@ class LineupPanel(QWidget):
         play_row = QHBoxLayout(self.play_buttons)
         play_row.setContentsMargins(0, 0, 0, 0)
         play_row.setSpacing(6)
-        for btn in (ed.clear_button, ed.undo_button, ed.redo_button, ed.prev_button,
-                    ed.next_button):
+        for btn in (ed.prev_button, ed.next_button, ed.clear_button, ed.undo_button,
+                    ed.redo_button):
             play_row.addWidget(btn)
         self.inning_nav = QWidget(objectName="notationPage")
         nav_row = QHBoxLayout(self.inning_nav)
@@ -1063,13 +1077,17 @@ class LineupPanel(QWidget):
         self._bar = bar
         bar.setContentsMargins(4, 6, 4, 2)
         bar.setSpacing(6)
-        bar.addWidget(self.play_buttons)
-        bar.addSpacing(12)
         bar.addWidget(self.slim_button)
         bar.addSpacing(12)
         for btn in (self.up_button, self.down_button, self.add_button, self.remove_button):
             bar.addWidget(btn)
-        bar.addStretch(1)  # todos los botones alineados a la izquierda
+        # Hueco que deja los botones de la jugada justo encima de la captura
+        # (_align_play_buttons); sin la captura junto a la tabla queda en 12 px.
+        self._play_gap = QSpacerItem(PLAY_GAP, 0, QSizePolicy.Policy.Fixed,
+                                     QSizePolicy.Policy.Minimum)
+        bar.addItem(self._play_gap)
+        bar.addWidget(self.play_buttons)
+        bar.addStretch(1)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1136,12 +1154,45 @@ class LineupPanel(QWidget):
         self._refresh_stats()
         self._refresh_editor()
         self._refresh_slim()
+        for widget in (self.editor, self.table, self.remove_button):
+            widget.installEventFilter(self)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        # La captura puede sobrevivir al panel (queda en la columna de la ventana).
+        if not (isValid(self) and isValid(self.play_buttons)):
+            return False
+        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show,
+                            QEvent.Type.Hide):
+            self._align_play_buttons()
+        return super().eventFilter(obj, event)
+
+    def _align_play_buttons(self) -> None:
+        """Con la captura junto a la tabla, los botones de la jugada empiezan a
+        su altura en x (encima de ella), en la fila de Subir · Bajar."""
+        gap = PLAY_GAP
+        if (self.play_buttons.parent() is self and self.editor.parent() is self
+                and self.editor.isVisible()):
+            # El layout no pone espaciado junto al hueco: solo uno, antes de los botones.
+            start = self.remove_button.geometry().right() + 1 + self._bar.spacing()
+            gap = max(PLAY_GAP, self.editor.geometry().x() - start)
+        if self._play_gap.sizeHint().width() != gap:
+            self._play_gap.changeSize(gap, 0, QSizePolicy.Policy.Fixed,
+                                      QSizePolicy.Policy.Minimum)
+            self._bar.invalidate()
+
+    def dock_play_buttons(self) -> None:
+        """Regresa los botones de la jugada a la barra (encima de la captura);
+        para sacarlos basta con agregarlos a otro layout."""
+        self._bar.insertWidget(self._bar.indexOf(self.remove_button) + 2, self.play_buttons)
+        self.play_buttons.show()
+        self._align_play_buttons()
 
     def dock_editor(self) -> None:
         """Pone la captura justo a la derecha de la tabla (vista compacta); para
         sacarla basta con agregarla a otro layout."""
         self._body.insertWidget(1, self.editor, 0, Qt.AlignmentFlag.AlignTop)
         self.editor.show()
+        self.dock_play_buttons()
 
     @staticmethod
     def _button(icon: str, tip: str, color: str = "#ffffff") -> QPushButton:
@@ -1150,6 +1201,15 @@ class LineupPanel(QWidget):
         btn.setIconSize(QSize(13, 13))
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         return btn
+
+    def take_slim_button(self) -> QPushButton:
+        """Saca de la barra el botón de vista compacta / completa (con su espacio)
+        para ponerlo en otro lugar; sigue manejando la vista de este panel."""
+        i = self._bar.indexOf(self.slim_button)
+        if i >= 0:
+            self._bar.takeAt(i + 1)  # el espacio que lo separaba de Subir
+            self._bar.takeAt(i)
+        return self.slim_button
 
     def _refresh_slim_button(self, slim: bool) -> None:
         """Icono y tooltip de la vista que se mostrará al presionar."""
@@ -1283,7 +1343,7 @@ class LineupPanel(QWidget):
                 self.table.play_changed(merge=True)  # vuelve a llamar a _refresh_editor
                 return
             for s, base in candidates.items():
-                dp_runners.append((s, f"{BASE_NAMES[base]} · {team.runner_name(s, inning)}"))
+                dp_runners.append((s, f"{i18n.tr(BASE_NAMES[base])} · {team.runner_name(s, inning)}"))
         locked = self.table.capture_lock()
         if locked and self.table.game_outs is not None:
             # No batea este equipo: los outs del juego, igual que el marcador.

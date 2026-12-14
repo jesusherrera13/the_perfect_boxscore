@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from boxscore import i18n
 from boxscore.models import INNINGS
 from boxscore.scorecard import Situation, game_situation
 from boxscore.widgets.bases import BasesWidget
@@ -53,6 +54,7 @@ class ScoreboardWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.main: MainWindow | None = None
         self.mode = LINESCORE
+        i18n.hub.changed.connect(self.refresh)
 
         # --- Línea por entradas ------------------------------------------------
         grid = QGridLayout()
@@ -63,6 +65,8 @@ class ScoreboardWindow(QWidget):
         totals_col = INNINGS + 3
         for i, text in enumerate([str(i) for i in range(1, INNINGS + 1)] + ["R", "H", "E"]):
             lbl = self._cell(text, "sbHeader")
+            if i >= INNINGS:  # R / H / E: C / H / E en español
+                i18n.bind(lbl, text, kind="code")
             if i < INNINGS:
                 self.inning_headers.append(lbl)
                 grid.addWidget(lbl, 0, i + 2)
@@ -130,8 +134,8 @@ class ScoreboardWindow(QWidget):
         right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         center = Qt.AlignmentFlag.AlignCenter
-        slim.addWidget(QLabel("VISITANTE", objectName="sbSlimCaption"), 0, 0, right)
-        slim.addWidget(QLabel("LOCAL", objectName="sbSlimCaption"), 0, 4, left)
+        slim.addWidget(i18n.bind(QLabel(objectName="sbSlimCaption"), "VISITANTE"), 0, 0, right)
+        slim.addWidget(i18n.bind(QLabel(objectName="sbSlimCaption"), "LOCAL"), 0, 4, left)
         self.slim_names = {"away": QLabel(objectName="sbTeam"), "home": QLabel(objectName="sbTeam")}
         self.slim_runs = {"away": QLabel(objectName="sbRuns"), "home": QLabel(objectName="sbRuns")}
         slim.addWidget(self.slim_names["away"], 1, 0, right)
@@ -213,7 +217,7 @@ class ScoreboardWindow(QWidget):
         for key, team, table in (("away", m.away, m.away_table), ("home", m.home, m.home_table)):
             row = self.rows[key]
             line = table.line()
-            row["name"].setText(team.name or ("VISITANTE" if key == "away" else "LOCAL"))
+            row["name"].setText(team.name or i18n.tr("VISITANTE" if key == "away" else "LOCAL"))
             self.slim_names[key].setText(row["name"].text())
             self.slim_runs[key].setText(str(line.runs))
             for lbl, runs in zip(row["innings"], line.runs_by_inning):
@@ -234,12 +238,12 @@ class ScoreboardWindow(QWidget):
             lbl.style().polish(lbl)
 
         if sit is None:
-            inning_text = "Final"
+            inning_text = i18n.tr("Final")
             balls = strikes = outs = 0
             bases: frozenset[int] = frozenset()
         else:
             arrow = "▲" if sit.batting == "away" else "▼"
-            inning_text = f"{arrow} {sit.inning}ª"
+            inning_text = f"{arrow} {i18n.inning(sit.inning)}"
             editor = (m.away_panel if sit.batting == "away" else m.home_panel).editor
             balls, strikes = editor.balls_count.value(), editor.strikes_count.value()
             outs, bases = sit.outs, sit.bases

@@ -26,9 +26,11 @@ def flush(app):
 
 
 def press(editor, text):
-    """Hace clic en el botón del panel de captura (o de su barra) con ese texto."""
+    """Hace clic en el botón del panel de captura (o de su barra) con ese texto
+    (o con ese código de jugada: "GO" aunque en español diga "RO")."""
     for btn in editor.window().findChildren(QPushButton):
-        if btn.text() == text and btn.isVisible() and btn.isEnabled():
+        if ((btn.text() == text or btn.property("code") == text)
+                and btn.isVisible() and btn.isEnabled()):
             btn.click()
             return
     raise AssertionError(f"botón {text!r} no disponible")
@@ -119,31 +121,83 @@ def test_substitute_cells_follow_entered_inning(app):
     assert not cell(table, 1, 2).flags() & Qt.ItemFlag.ItemIsEnabled
 
 
-def test_ground_out_shows_fielding_combinations(app):
-    from boxscore.widgets.play_editor import GROUND_OUT_GROUPS
-
+def test_ground_out_builds_play_from_two_position_rows(app):
     panel = LineupPanel(TeamGame(name="X"))
     panel.show()
     table, editor = panel.table, panel.editor
     table.set_current(table.team.lineup[0][0], 1)
-    assert editor.generic_notation.isVisible() and not editor.ground_out_notation.isVisible()
+    assert editor.generic_notation.isVisible() and not editor.go_builder.isVisible()
 
     press(editor, "GO")
-    assert editor.ground_out_notation.isVisible() and not editor.generic_notation.isVisible()
-    codes = [c for line in GROUND_OUT_GROUPS for _, group in line for c in group]
-    assert len(codes) == len(set(codes)) == 17
-    assert all(c.endswith(("3", "U")) or c in ("3-1", "4-1", "3-4") for c in codes)  # out en 1ra
-    assert {"1U", "2U", "3U", "4U", "5U", "6U"} <= set(codes)
-    press(editor, "1-3")
-    assert table.team.lineup[0][0].plays[1].notation == "1-3"
-    press(editor, "9-3")  # cambia la combinación (no la encadena)
-    play = table.team.lineup[0][0].plays[1]
-    assert play.notation == "9-3" and play.label() == "9-3" and play.outs == 1
-    assert [b.text() for b in editor.ground_out_group.buttons() if b.isChecked()] == ["9-3"]
+    assert editor.go_builder.isVisible() and not editor.generic_notation.isVisible()
+    assert not editor.ground_out_notation.isVisible()
+    assert [b.text() for b in editor.go_fielder_buttons] == list("123456789")
+    assert [b.text() for b in editor.go_receiver_buttons] == list("123456789")
+    assert not any(b.isEnabled() for b in editor.go_receiver_buttons)  # primero quien fildea
 
+    def play():
+        return table.team.lineup[0][0].plays[1]
+
+    def checked(btns):
+        return [b.text() for b in btns if b.isChecked()]
+
+    editor.go_fielder_buttons[5].click()   # fildea el 6
+    assert play().notation == "6"
+    editor.go_receiver_buttons[2].click()  # tira al 3
+    assert play().notation == "6-3" and play().label() == "6-3" and play().outs == 1
+    assert checked(editor.go_fielder_buttons) == ["6"]
+    assert checked(editor.go_receiver_buttons) == ["3"]
+    editor.go_fielder_buttons[8].click()   # cambia quien fildea, conserva a quien tira
+    assert play().notation == "9-3"
+    editor.go_receiver_buttons[0].click()  # 9-1
+    assert play().notation == "9-1"
+    editor.go_fielder_buttons[2].click()
+    editor.go_receiver_buttons[2].click()  # misma posición: desatendido
+    assert play().notation == "3U"
+    assert checked(editor.go_fielder_buttons) == checked(editor.go_receiver_buttons) == ["3"]
+
+    press(editor, "DP")  # la parte del bateador en un DP usa las combinaciones
+    assert editor.ground_out_notation.isVisible() and not editor.go_builder.isVisible()
     press(editor, "1B")  # otra jugada: regresan las posiciones
-    assert editor.generic_notation.isVisible()
+    assert editor.generic_notation.isVisible() and not editor.go_builder.isVisible()
     assert not hasattr(editor, "notation_edit")  # sin el campo "Otra..."
+
+
+def test_ground_out_hides_running_and_splits_position_rows(app):
+    panel = LineupPanel(TeamGame(name="X"))
+    panel.show()
+    table, editor = panel.table, panel.editor
+    table.set_current(table.team.lineup[0][0], 1)
+    # Bateador out o jonrón: sin corrido ni robos (como en RO).
+    for result in ("K", "ꓘ", "GO", "FO", "LO", "DP", "SF", "SH", "HR"):
+        press(editor, "1B")
+        assert editor.running_caption.isVisible() and editor.running_row.isVisible()
+        press(editor, result)
+        assert not editor.running_caption.isVisible(), result
+        assert not editor.running_row.isVisible(), result
+    # Se embasó: sí corre.
+    for result in ("1B", "IH", "2B", "3B", "BB", "IBB", "HBP", "K+", "ꓘ+", "FC", "ROE"):
+        press(editor, result)
+        assert editor.running_caption.isVisible() and editor.running_row.isVisible(), result
+
+    editor.set_tall(True)  # en columna: fildea y tira a en dos renglones (5 + 4)
+    press(editor, "GO")
+    assert not editor.running_row.isVisible()
+    for btns in (editor.go_fielder_buttons, editor.go_receiver_buttons):
+        assert len({b.y() for b in btns[:5]}) == 1 and len({b.y() for b in btns[5:]}) == 1
+        assert btns[5].y() > btns[0].y()
+
+
+def test_parse_and_build_ground_out():
+    from boxscore.widgets.play_editor import build_ground_out, parse_ground_out
+
+    assert parse_ground_out("6-3") == ("6", "3")
+    assert parse_ground_out("3U") == ("3", "3")
+    assert parse_ground_out("6") == ("6", "")
+    assert parse_ground_out("6-4-3") == ("", "")
+    assert build_ground_out("9", "1") == "9-1"
+    assert build_ground_out("4", "4") == "4U"
+    assert build_ground_out("5", "") == "5"
 
 
 def test_only_current_cell_is_highlighted(app):
@@ -210,7 +264,7 @@ def test_stolen_bases_shown_in_cell(app):
     press(editor, "1B")
     press(editor, "SB 2")
     press(editor, "SB 3")
-    assert cell(table, 0, 1).text() == "1B\nSB2·3"
+    assert cell(table, 0, 1).text() == "1B\nBR2·3"  # SB (bases robadas) en español
     from boxscore.widgets.diamond import DIAMOND_ROLE
     assert cell(table, 0, 1).data(DIAMOND_ROLE).stolen == {2, 3}
 

@@ -249,6 +249,8 @@ class SavedGame:
     # Partido y torneo de eljuegoperfecto.com (None = partido capturado a mano).
     game_id: int | None = None
     tournament_id: int | None = None
+    # Idioma de las etiquetas y de la nomenclatura ("es" / "en").
+    language: str = "es"
 
 
 def current_cell(team: TeamGame, batter: Batter | None, inning: int) -> CurrentCell | None:
@@ -267,6 +269,7 @@ def game_to_dict(game: SavedGame) -> dict:
         "tab": game.tab,
         "game_id": game.game_id,
         "tournament_id": game.tournament_id,
+        "language": game.language,
         "away": team_to_dict(game.away),
         "home": team_to_dict(game.home),
         "current": {
@@ -290,6 +293,7 @@ def game_from_dict(data: dict) -> SavedGame:
         tab=int(data.get("tab", 0)),
         game_id=_opt_int(data.get("game_id")),
         tournament_id=_opt_int(data.get("tournament_id")),
+        language=data.get("language") if data.get("language") in ("es", "en") else "es",
     )
 
 

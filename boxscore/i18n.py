@@ -1,0 +1,310 @@
+"""Idioma de la interfaz: español (por omisión) o inglés.
+
+Los textos se escriben en español en el código y ``tr()`` los traduce al
+idioma elegido. Las abreviaturas de jugadas y estadísticas se guardan siempre
+con su código en inglés (el de las anotaciones de MLB: ``AB``, ``GO``,
+``HBP``…) y ``code()`` da la abreviatura del idioma elegido; los códigos nunca
+cambian en el partido guardado ni en lo que se envía a eljuegoperfecto.com.
+
+Los widgets que se crean una vez se registran con ``bind()`` y se actualizan
+solos al cambiar de idioma; los que arman su texto al refrescarse se conectan a
+``hub.changed``.
+"""
+from __future__ import annotations
+
+import re
+from typing import Callable
+
+from PySide6.QtCore import QObject, Signal
+
+ES, EN = "es", "en"
+LANGUAGES = {ES: "Español", EN: "English"}
+DEFAULT_LANGUAGE = ES
+
+# --------------------------------------------------------------- abreviaturas
+# Código (inglés, estándar de MLB) -> abreviatura en español, como en los box
+# scores de las ligas mexicanas. Lo que no está aquí se escribe igual en los
+# dos idiomas (H, BB, K, HR, 1B, 2B, 3B, DP, PK, BK…).
+ES_CODES = {
+    # Bateo
+    "AB": "VB",     # veces al bat
+    "R": "C",       # carreras anotadas
+    "RBI": "CP",    # carreras producidas
+    "SB": "BR",     # bases robadas
+    "LOB": "QB",    # quedados en base
+    "AVG": "PRO",   # promedio de bateo
+    "E": "E",       # errores
+    # Pitcheo
+    "IP": "EL",     # entradas lanzadas
+    "ER": "CL",     # carreras limpias
+    "NP": "NL",     # número de lanzamientos
+    "HBP": "GP",    # golpeado por lanzamiento
+    # Jugadas
+    "IH": "HC",     # hit al cuadro
+    "IBB": "BBI",   # base por bolas intencional
+    "GO": "RO",     # rodado (rola) para out
+    "FO": "F",      # elevado (fly) para out
+    "LO": "L",      # línea para out
+    "FC": "BO",     # bola ocupada (fielder's choice)
+    "ROE": "E",     # se embasó por error
+    "SF": "FS",     # fly de sacrificio
+    "SH": "TS",     # toque de sacrificio
+}
+# Abreviaturas que en el código están en español -> inglés.
+EN_CODES = {
+    "CE": "PR",     # corredor emergente -> pinch runner
+    "PC": "TU",     # out en pisa y corre -> tag up
+}
+# Nombre completo de cada estadística y de cada jugada (para los tooltips).
+STAT_NAMES = {
+    ES: {
+        "AB": "Veces al bat", "R": "Carreras anotadas", "H": "Hits",
+        "RBI": "Carreras producidas", "BB": "Bases por bolas", "K": "Ponches",
+        "SB": "Bases robadas", "PK": "Outs por revire (pickoff)",
+        "DP": "Dobles plays en que bateó", "LOB": "Quedados en base",
+        "AVG": "Promedio de bateo",
+    },
+    EN: {
+        "AB": "At bats", "R": "Runs", "H": "Hits", "RBI": "Runs batted in",
+        "BB": "Bases on balls (walks)", "K": "Strikeouts", "SB": "Stolen bases",
+        "PK": "Picked off", "DP": "Grounded into double play", "LOB": "Left on base",
+        "AVG": "Batting average",
+    },
+}
+PLAY_NAMES = {
+    ES: {
+        "1B": "Sencillo", "IH": "Hit al cuadro", "2B": "Doble", "3B": "Triple", "HR": "Jonrón",
+        "BB": "Base por bolas", "IBB": "Base por bolas intencional",
+        "HBP": "Golpeado por lanzamiento",
+        "K+": "Ponche tirándole y se embasa (WP/PB)",
+        "ꓘ+": "Ponche cantado y se embasa (WP/PB)",
+        "K": "Ponche tirándole", "ꓘ": "Ponche cantado (sin tirarle)",
+        "GO": "Rodado (rola) para out", "FO": "Elevado (fly) para out", "LO": "Línea para out",
+        "DP": "Doble play", "FC": "Bola ocupada: el bateador se embasa y sacan out a un corredor",
+        "ROE": "Se embasó por error", "SF": "Fly de sacrificio", "SH": "Toque de sacrificio",
+    },
+    EN: {
+        "1B": "Single", "IH": "Infield hit", "2B": "Double", "3B": "Triple", "HR": "Home run",
+        "BB": "Base on balls", "IBB": "Intentional base on balls", "HBP": "Hit by pitch",
+        "K+": "Strikeout swinging, reached base (WP/PB)",
+        "ꓘ+": "Strikeout looking, reached base (WP/PB)",
+        "K": "Strikeout swinging", "ꓘ": "Strikeout looking",
+        "GO": "Ground out", "FO": "Fly out", "LO": "Line out", "DP": "Double play",
+        "FC": "Fielder's choice: batter reaches, a runner is out",
+        "ROE": "Reached on error", "SF": "Sacrifice fly", "SH": "Sacrifice bunt",
+    },
+}
+
+# --------------------------------------------------------------- textos
+# Texto en español (como está en el código) -> inglés.
+EN_TEXTS = {
+    # Marcador y equipos
+    "Visita": "Away",
+    "Visitante": "Away",
+    "Ent.": "Inn.",
+    "Local": "Home",
+    "VISITANTE": "AWAY",
+    "LOCAL": "HOME",
+    "Nombre de la visita": "Away team name",
+    "Nombre del local": "Home team name",
+    "Idioma": "Language",
+    "Idioma de las etiquetas y de la nomenclatura de las estadísticas":
+        "Language of the labels and the stats abbreviations",
+    "Final": "Final",
+    "Bateadores": "Batters",
+    "Lanzadores": "Pitchers",
+    # Tabla de bateadores
+    "Jugador": "Player",
+    "Pos": "Pos",
+    "Totales": "Totals",
+    "Sustituto": "Substitute",
+    "Bateador": "Batter",
+    # Lanzadores
+    "#": "#",
+    "Lanzador": "Pitcher",
+    "Abridor": "Starter",
+    "Relevista": "Reliever",
+    "provisional": "provisional",
+    "Agregar relevista": "Add reliever",
+    "El relevista lanza desde la entrada y los outs que indiques":
+        "The reliever pitches from the inning and outs you choose",
+    "Entradas lanzadas (5.1 = 5 entradas y 1 out)": "Innings pitched (5.1 = 5 innings and 1 out)",
+    "Hits recibidos": "Hits allowed",
+    "Sencillos recibidos": "Singles allowed",
+    "Dobles recibidos": "Doubles allowed",
+    "Triples recibidos": "Triples allowed",
+    "Home runs recibidos": "Home runs allowed",
+    "Carreras recibidas": "Runs allowed",
+    "Carreras limpias: iguales a R; corrígelas si alguna fue por error":
+        "Earned runs: same as R; correct them if any came from an error",
+    "Ponches": "Strikeouts",
+    "Bases por bolas": "Bases on balls",
+    "Bateadores golpeados": "Hit batters",
+    "Número de lanzamientos": "Number of pitches",
+    "Balks": "Balks",
+    "0 outs": "0 outs",
+    "1 out": "1 out",
+    "2 outs": "2 outs",
+    # Cuenta
+    "Bolas": "Balls",
+    "Strikes": "Strikes",
+    "Outs": "Outs",
+    "Bolas del turno (4 = base por bolas)": "Balls in the at bat (4 = walk)",
+    "Strikes del turno (3 = ponche)": "Strikes in the at bat (3 = strikeout)",
+    "Base por bolas": "Walk",
+    "Ponche": "Strikeout",
+    # Captura de la jugada
+    "Jugada": "Play",
+    "Hit": "Hit",
+    "Embasado": "On base",
+    "Out": "Out",
+    "Otro": "Other",
+    "Anotación": "Scoring",
+    "Corrido": "Base running",
+    "Llegó a": "Reached",
+    "Robó": "Stole",
+    "Emergente": "Pinch runner",
+    "Corre": "Runs",
+    "desde": "from",
+    "Pisa y corre": "Tag up",
+    "Out en": "Out at",
+    "Impulsadas": "Runs batted in",
+    "Doble play": "Double play",
+    "Bola ocupada": "Fielder's choice",
+    "Out del corredor en": "Runner out at",
+    "Out en DP": "Out in DP",
+    "Out en 1ra": "Out at 1st",
+    "Cubriendo 1ra": "Covering 1st",
+    "Desatendido (U)": "Unassisted (U)",
+    "Fildea": "Fielded by",
+    "Tira a": "Throws to",
+    "Elige quién fildea": "Pick the fielder",
+    "Elige a quién tira": "Pick who gets the throw",
+    "Forzado en 2da": "Forced at 2nd",
+    "en 3ra": "at 3rd",
+    "en home": "at home",
+    "Otra...": "Other...",
+    "✕  Out en base": "✕  Out on base",
+    "Se embasó y después fue out": "Reached base and was put out later",
+    "Sin corredores en base": "No runners on base",
+    "Agrega un sustituto en este turno": "Add a substitute in this slot",
+    "Haz clic en una casilla de entrada para capturar la jugada":
+        "Click an inning cell to record the play",
+    # Bases
+    "1ra": "1st",
+    "2da": "2nd",
+    "3ra": "3rd",
+    "Home": "Home",
+    # Game Stats
+    "Juego": "Game",
+    "Temporada": "Season",
+    "TEMPORADA": "SEASON",
+    "JUEGOS": "GAMES",
+    "HOME RUNS": "HOME RUNS",
+    "IMPULSADAS": "RBI",
+    "ANOTADAS": "RUNS",
+}
+
+_lang = DEFAULT_LANGUAGE
+
+
+class _Hub(QObject):
+    changed = Signal(str)  # código del idioma nuevo
+
+
+hub = _Hub()
+
+
+def language() -> str:
+    return _lang
+
+
+def set_language(lang: str) -> None:
+    """Cambia el idioma y actualiza los widgets registrados."""
+    global _lang
+    if lang not in LANGUAGES:
+        lang = DEFAULT_LANGUAGE
+    if lang == _lang:
+        return
+    _lang = lang
+    _refresh_bound()
+    hub.changed.emit(lang)
+
+
+def tr(text: str) -> str:
+    """Texto en español -> en el idioma elegido (sin traducción: igual)."""
+    if _lang == EN:
+        return EN_TEXTS.get(text, text)
+    return text
+
+
+def code(abbr: str) -> str:
+    """Código de jugada o estadística (inglés) -> abreviatura del idioma."""
+    return (ES_CODES if _lang == ES else EN_CODES).get(abbr, abbr)
+
+
+def stat_name(abbr: str) -> str:
+    """Nombre completo de la estadística ('' si no lo hay)."""
+    return STAT_NAMES[_lang].get(abbr, "")
+
+
+def play_name(abbr: str) -> str:
+    """Nombre completo de la jugada ('' si no lo hay)."""
+    return PLAY_NAMES[_lang].get(abbr, "")
+
+
+_TOKENS = {
+    ES: re.compile(r"\b(IBB|HBP|ROE|LOB|IH|GO|FO|LO|FC|SF|SH|SB)(?![A-Za-z])"),
+    EN: re.compile(r"\b(" + "|".join(EN_CODES) + r")(?![A-Za-z])"),
+}
+
+
+def play_text(text: str) -> str:
+    """Anotación de una casilla ('GO', 'SF9', 'ROE-6', 'SB2·3', 'FC②', 'PC 7-2'…)
+    con las abreviaturas del idioma. Las secuencias de fildeo y F8 / L7 (fly y
+    línea, iguales en los dos idiomas) no cambian."""
+    if not text:
+        return text
+    return _TOKENS[_lang].sub(lambda m: code(m.group(1)), text)
+
+
+def inning(n: int) -> str:
+    """'6ª' / '6th'."""
+    if _lang == EN:
+        suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+        return f"{n}{suffix}"
+    return f"{n}ª"
+
+
+# --------------------------------------------------------------- widgets
+_bound: list[tuple[object, Callable[[], str], str]] = []
+
+
+def bind(obj, text: str | Callable[[], str], setter: str = "setText", *, kind: str = "text"):
+    """Pone el texto en ``obj`` (con ``setter``) y lo vuelve a poner al cambiar
+    de idioma. ``kind``: "text" = texto en español (``tr``), "code" = código
+    (``code``). ``text`` también puede ser una función que arma el texto."""
+    if callable(text):
+        make = text
+    elif kind == "code":
+        make = lambda: code(text)  # noqa: E731
+    else:
+        make = lambda: tr(text)  # noqa: E731
+    getattr(obj, setter)(make())
+    _bound.append((obj, make, setter))
+    return obj
+
+
+def _refresh_bound() -> None:
+    from shiboken6 import isValid
+
+    alive = []
+    for obj, make, setter in _bound:
+        if not isValid(obj):
+            continue
+        try:
+            getattr(obj, setter)(make())
+        except RuntimeError:  # el objeto de Qt ya se borró
+            continue
+        alive.append((obj, make, setter))
+    _bound[:] = alive

@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from boxscore import i18n
 from boxscore.models import (
     BASE_NAMES,
     HITS,
@@ -64,6 +65,30 @@ DP_RUNNER_GROUPS = [
 # Out en base en pisa y corre: tiro de un jardinero (7, 8, 9) a una posición
 # del cuadro del 1 al 4 (p. ej. 7-2: el izquierdo tira a home).
 TAG_OUT_CODES = [f"{of}-{inf}" for of in "789" for inf in "1234"]
+POSITIONS = [str(p) for p in range(1, 10)]
+
+
+def parse_ground_out(notation: str) -> tuple[str, str]:
+    """``"6-3"`` -> ("6", "3"); ``"3U"`` -> ("3", "3"); ``"6"`` -> ("6", "");
+    cualquier otra cosa (p. ej. "6-4-3") -> ("", "")."""
+    n = notation.strip().upper()
+    if len(n) == 1 and n in POSITIONS:
+        return n, ""
+    if len(n) == 2 and n[0] in POSITIONS and n[1] == "U":
+        return n[0], n[0]
+    if len(n) == 3 and n[0] in POSITIONS and n[1] == "-" and n[2] in POSITIONS:
+        return n[0], n[2]
+    return "", ""
+
+
+def build_ground_out(fielder: str, receiver: str) -> str:
+    """Arma la anotación del rodado: quien fildea y a quien tira (misma
+    posición = out desatendido, "3U")."""
+    if not receiver:
+        return fielder
+    return f"{fielder}U" if receiver == fielder else f"{fielder}-{receiver}"
+
+
 BASE_OF_GROUP = {
     "Out en 1ra": "1ra", "Cubriendo 1ra": "1ra", "Forzado en 2da": "2da", "en 3ra": "3ra",
     "en home": "home",
@@ -82,7 +107,8 @@ SEQUENCE_RESULTS = {"GO", "DP", "FC", "SH", "ROE"}
 BUTTONS_PER_ROW = 6  # en columna (vista angosta): tope de botones por renglón
 
 def _caption(text: str, name: str = "groupCaption") -> QLabel:
-    lbl = QLabel(text, objectName=name)
+    # Cambia con el idioma; "RBI" es una abreviatura (CP en español).
+    lbl = i18n.bind(QLabel(objectName=name), text, kind="code" if text == "RBI" else "text")
     lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
     return lbl
 
@@ -223,7 +249,8 @@ class PlayEditor(QFrame):
         for caption, codes in (("Hit", HITS), ("Embasado", ON_BASE), ("Out", OUTS), ("Otro", OTHER)):
             self._result_buttons[caption] = []
             for code in codes:
-                btn = _button(code)
+                btn = i18n.bind(_button(""), code, kind="code")
+                i18n.bind(btn, lambda c=code: i18n.play_name(c), "setToolTip")
                 btn.setProperty("code", code)
                 self.result_group.addButton(btn)
                 self._result_buttons[caption].append(btn)
@@ -249,16 +276,36 @@ class PlayEditor(QFrame):
                 groups.append((caption, btns))
             self._go_lines.append(groups)
         self.ground_out_group.buttonClicked.connect(self._on_ground_out)
+        # Rodado (GO): se arma con dos filas de posiciones, quien fildea y a
+        # quien tira (6 + 3 = "6-3"; la misma posición en ambas = "3U").
+        self.go_fielder_group = QButtonGroup(self)
+        self.go_receiver_group = QButtonGroup(self)
+        self.go_fielder_buttons: list[QPushButton] = []
+        self.go_receiver_buttons: list[QPushButton] = []
+        for pos in POSITIONS:
+            fielder = _button(pos, tip=f"Fildea el {FIELDERS[pos]}")
+            receiver = _button(pos, tip=f"Tira al {FIELDERS[pos]} "
+                                        f"(si es el mismo que fildea: out desatendido)")
+            for btn in (fielder, receiver):
+                btn.setProperty("position", pos)
+            self.go_fielder_group.addButton(fielder, int(pos))
+            self.go_receiver_group.addButton(receiver, int(pos))
+            self.go_fielder_buttons.append(fielder)
+            self.go_receiver_buttons.append(receiver)
+        self.go_fielder_group.idClicked.connect(self._on_go_fielder)
+        self.go_receiver_group.idClicked.connect(self._on_go_receiver)
+        self.go_preview = QLabel(objectName="groupCaption")
 
         # --- Corrido ----------------------------------------------------------
         self.base_group = QButtonGroup(self)
         self._base_buttons = []
         for base, name in BASE_NAMES.items():
-            btn = _button(name)
+            btn = i18n.bind(_button(""), name)
             self.base_group.addButton(btn, base)
             self._base_buttons.append(btn)
         self.base_group.idClicked.connect(self._on_base)
-        self.out_on_base = _button("✕  Out en base", tip="Se embasó y después fue out")
+        self.out_on_base = i18n.bind(_button(""), "✕  Out en base")
+        i18n.bind(self.out_on_base, "Se embasó y después fue out", "setToolTip")
         self.out_on_base.toggled.connect(self._on_out_on_base)
         self.pickoff = _button("PK", tip="Out por revire (pickoff): el lanzador o el\n"
                                          "receptor lo sorprendió fuera de la base")
@@ -274,7 +321,8 @@ class PlayEditor(QFrame):
         self.steal_buttons: dict[int, QPushButton] = {}
         tips = {2: "Robo de 2da base", 3: "Robo de 3ra base", 4: "Robo de home"}
         for base, name in STEAL_NAMES.items():
-            btn = _button(name, tip=tips[base])
+            btn = i18n.bind(_button("", tip=tips[base]), lambda n=name: i18n.play_text(n))
+            btn.setProperty("code", name)  # "SB 2" (en español dice "BR 2")
             btn.toggled.connect(lambda checked, b=base: self._on_steal(b, checked))
             self.steal_buttons[base] = btn
 
@@ -289,7 +337,8 @@ class PlayEditor(QFrame):
             self.tag_out_group.addButton(btn)
             self._tag_buttons[code[0]].append(btn)
         self.tag_out_group.buttonClicked.connect(self._on_tag_out)
-        self.tag_out_edit = QLineEdit(placeholderText="Otra...", objectName="notationEdit")
+        self.tag_out_edit = i18n.bind(QLineEdit(objectName="notationEdit"), "Otra...",
+                                      "setPlaceholderText")
         self.tag_out_edit.setFixedWidth(70)
         self.tag_out_edit.textEdited.connect(self._on_tag_out_text)
 
@@ -317,26 +366,28 @@ class PlayEditor(QFrame):
 
         # --- Corredor emergente: quién corrió por el bateador y desde qué base ---
         self.pr_caption = _caption("Emergente", "rowCaption")
+        # Como los demás grupos: cada etiqueta arriba y sus botones debajo.
         self.pr_row = QWidget(objectName="notationPage")
-        self.pr_layout = QHBoxLayout(self.pr_row)
+        self.pr_layout = QVBoxLayout(self.pr_row)
         self.pr_layout.setContentsMargins(0, 0, 0, 0)
+        self.pr_layout.setSpacing(4)
         self.pr_layout.addWidget(_caption("Corre"))
         self.pr_group = QButtonGroup(self)
         self.pr_group.setExclusive(False)  # otro clic en el mismo lo quita
         self.pr_group.idClicked.connect(self._on_pinch_runner)
         self.pr_hint = QLabel(objectName="groupCaption")
-        self.pr_layout.addWidget(self.pr_hint)
-        self.pr_layout.addSpacing(8)
+        self._pr_runner_row = _row([self.pr_hint])  # los sustitutos van antes del aviso
+        self.pr_layout.addLayout(self._pr_runner_row)
         self.pr_layout.addWidget(_caption("desde"))
         self.pr_base_group = QButtonGroup(self)
         self._pr_base_buttons = []
         for base in (1, 2, 3):
-            btn = _button(BASE_NAMES[base], tip=f"El corredor emergente entró en {BASE_NAMES[base]}")
+            btn = i18n.bind(_button("", tip=f"El corredor emergente entró en {BASE_NAMES[base]}"),
+                            BASE_NAMES[base])
             self.pr_base_group.addButton(btn, base)
             self._pr_base_buttons.append(btn)
-            self.pr_layout.addWidget(btn)
+        self.pr_layout.addLayout(_row(self._pr_base_buttons))
         self.pr_base_group.idClicked.connect(self._on_pinch_base)
-        self.pr_layout.addStretch()
         self._pr_options: list[tuple[int, str]] = []
 
         # --- Out del corredor en un DP (en su propio turno): "6-4", "4-6"... ----
@@ -356,7 +407,8 @@ class PlayEditor(QFrame):
                 groups.append((caption, btns))
             self._dp_out_lines.append(groups)
         self.dp_notation_group.buttonClicked.connect(self._on_dp_notation)
-        self.dp_notation_edit = QLineEdit(placeholderText="Otra...", objectName="notationEdit")
+        self.dp_notation_edit = i18n.bind(QLineEdit(objectName="notationEdit"), "Otra...",
+                                          "setPlaceholderText")
         self.dp_notation_edit.setFixedWidth(70)
         self.dp_notation_edit.textEdited.connect(self._on_dp_notation_text)
         self._dp_available = False
@@ -369,6 +421,7 @@ class PlayEditor(QFrame):
         self.locked = False
         self._build()
         self.set_target(None)
+        i18n.hub.changed.connect(self._sync)  # textos que dependen de la jugada
 
     # ------------------------------------------------------------------ API
     def set_target(
@@ -399,7 +452,7 @@ class PlayEditor(QFrame):
             self._reset_count()  # otro turno: la cuenta empieza en 0-0
         self.play = play
         if play is None:
-            self.title.setText("Haz clic en una casilla de entrada para capturar la jugada")
+            self.title.setText(i18n.tr("Haz clic en una casilla de entrada para capturar la jugada"))
             self.outs_display.set_outs(None)
         else:
             if locked:
@@ -466,17 +519,23 @@ class PlayEditor(QFrame):
         # Anotación: posiciones, o las combinaciones de los rodados.
         self.generic_notation = _page(_row(self.notation_buttons))
         self.ground_out_notation = _page(lines([groups_line(line) for line in self._go_lines]))
+        self.go_builder = _page(_labeled([("Fildea", self.go_fielder_buttons),
+                                          ("Tira a", [*self.go_receiver_buttons, 8,
+                                                      self.go_preview])]))
         box = QVBoxLayout()
         box.setContentsMargins(0, 0, 0, 0)
         box.addWidget(self.generic_notation)
+        box.addWidget(self.go_builder)
         box.addWidget(self.ground_out_notation)
         grid.addWidget(_caption("Anotación", "rowCaption"), 1, 0, top)
         grid.addLayout(box, 1, 1)
         # Corrido.
-        grid.addWidget(_caption("Corrido", "rowCaption"), 2, 0)
-        grid.addLayout(_row(["Llegó a", *self._base_buttons, 8, self.out_on_base, self.pickoff,
-                             self.pickoff_edit, self.dp_out_button, 8,
-                             "Robó", *self.steal_buttons.values()]), 2, 1)
+        self.running_caption = _caption("Corrido", "rowCaption")
+        self.running_row = _page(_row(["Llegó a", *self._base_buttons, 8, self.out_on_base,
+                                       self.pickoff, self.pickoff_edit, self.dp_out_button, 8,
+                                       "Robó", *self.steal_buttons.values()]))
+        grid.addWidget(self.running_caption, 2, 0)
+        grid.addWidget(self.running_row, 2, 1)
         # Corredor emergente.
         self.pr_layout.setContentsMargins(0, 0, 0, 0)
         grid.addWidget(self.pr_caption, 3, 0)
@@ -541,15 +600,23 @@ class PlayEditor(QFrame):
         self.generic_notation = _page(generic)
         self.ground_out_notation = _page(_stacked(
             split_groups([g for line in self._go_lines for g in line])))
+        # Rodado: las 9 posiciones de cada fila (fildea / tira a) en dos renglones (5 + 4).
+        self.go_builder = _page(_stacked(
+            split_groups([("Fildea", self.go_fielder_buttons),
+                          ("Tira a", self.go_receiver_buttons)], size=5)
+            + [("", [self.go_preview])]))
         notation = QVBoxLayout()
         notation.setSpacing(4)
         notation.addWidget(self.generic_notation)
+        notation.addWidget(self.go_builder)
         notation.addWidget(self.ground_out_notation)
         section(_caption("Anotación", "rowCaption"), notation)
-        section(_caption("Corrido", "rowCaption"), _stacked(
+        self.running_caption = _caption("Corrido", "rowCaption")
+        self.running_row = _page(_stacked(
             split_groups([("Llegó a", self._base_buttons)])
             + [("", [self.out_on_base, self.pickoff, self.pickoff_edit, self.dp_out_button])]
             + split_groups([("Robó", list(self.steal_buttons.values()))])))
+        section(self.running_caption, self.running_row)
         section(self.pr_caption, self.pr_row)
         self.tag_out_row = _page(_stacked(
             split_groups([("Out en" if of == "7" else "", btns)
@@ -590,7 +657,7 @@ class PlayEditor(QFrame):
         for i, (index, name) in enumerate(options):
             btn = _button(name, tip=f"{name} entra de corredor emergente por el bateador")
             self.pr_group.addButton(btn, index)
-            self.pr_layout.insertWidget(1 + i, btn)
+            self._pr_runner_row.insertWidget(i, btn)
             btn.show()
 
     def _sync(self) -> None:
@@ -672,7 +739,7 @@ class PlayEditor(QFrame):
         self.pr_row.setVisible(bool(max_base))
         for btn in self.pr_group.buttons():
             btn.setChecked(self.pr_group.id(btn) == play.pinch_runner)
-        self.pr_hint.setText("" if self._pr_options else "Agrega un sustituto en este turno")
+        self.pr_hint.setText("" if self._pr_options else i18n.tr("Agrega un sustituto en este turno"))
         self.pr_base_group.setExclusive(False)
         for base, btn in zip((1, 2, 3), self._pr_base_buttons):
             btn.setChecked(play.has_pinch_runner and base == play.pinch_base)
@@ -682,22 +749,45 @@ class PlayEditor(QFrame):
         # Doble play: se elige el corredor que fue el otro out; bola ocupada: el
         # corredor forzado (su out cuenta en este turno).
         is_dp = play.result in RUNNER_OUT_RESULTS
-        self.dp_caption.setText("Bola ocupada" if play.result == "FC" else "Doble play")
+        self.dp_caption.setText(i18n.tr("Bola ocupada" if play.result == "FC" else "Doble play"))
         self.dp_caption.setVisible(is_dp)
         self.dp_row.setVisible(is_dp)
         for btn in self.dp_group.buttons():
             btn.setChecked(self.dp_group.id(btn) == play.dp_runner)
-        self.dp_hint.setText("" if self._dp_options else "Sin corredores en base")
+        self.dp_hint.setText("" if self._dp_options else i18n.tr("Sin corredores en base"))
 
-        # Rodado (y la parte del bateador en un DP, p. ej. 4-3): se muestran las
-        # combinaciones de fildeo en lugar de las posiciones.
-        is_ground_out = play.result in ("GO", "DP")
-        self.generic_notation.setVisible(not is_ground_out)
-        self.ground_out_notation.setVisible(is_ground_out)
+        # Rodado (GO): se arma con quien fildea y a quien tira. La parte del
+        # bateador en un DP (p. ej. 4-3) usa las combinaciones de fildeo.
+        is_go, is_dp_batter = play.result == "GO", play.result == "DP"
+        self.generic_notation.setVisible(not (is_go or is_dp_batter))
+        self.go_builder.setVisible(is_go)
+        # Bateador out (K, ꓘ, RO, F, L, DP, FS, TS) o jonrón (llega a home solo):
+        # no hay corrido ni robos que anotar.
+        runs = not (batter_out or play.result == "HR")
+        self.running_caption.setVisible(runs)
+        self.running_row.setVisible(runs)
+        self.ground_out_notation.setVisible(is_dp_batter)
         self.ground_out_group.setExclusive(False)
         for btn in self.ground_out_group.buttons():
-            btn.setChecked(is_ground_out and btn.property("code") == play.notation)
+            btn.setChecked(is_dp_batter and btn.property("code") == play.notation)
         self.ground_out_group.setExclusive(True)
+        fielder, receiver = parse_ground_out(play.notation) if is_go else ("", "")
+        for group, chosen in ((self.go_fielder_group, fielder),
+                              (self.go_receiver_group, receiver)):
+            group.setExclusive(False)
+            for btn in group.buttons():
+                btn.setChecked(btn.property("position") == chosen)
+            group.setExclusive(True)
+        for btn in self.go_receiver_buttons:
+            btn.setEnabled(bool(fielder))  # primero quien fildea
+        if not is_go:
+            self.go_preview.clear()
+        elif fielder and receiver:
+            self.go_preview.setText(f"= {play.notation}")
+        elif fielder:
+            self.go_preview.setText(i18n.tr("Elige a quién tira"))
+        else:
+            self.go_preview.setText(i18n.tr("Elige quién fildea"))
 
     def _emit(self) -> None:
         self._sync()
@@ -721,6 +811,22 @@ class PlayEditor(QFrame):
     def _on_ground_out(self, btn: QPushButton) -> None:
         if self.play is not None:
             self.play.notation = btn.property("code")
+            self._emit()
+
+    def _on_go_fielder(self, pos: int) -> None:
+        """Cambia quien fildea; si ya había a quién tiraba, se conserva."""
+        if self.play is None:
+            return
+        _, receiver = parse_ground_out(self.play.notation)
+        self.play.notation = build_ground_out(str(pos), receiver)
+        self._emit()
+
+    def _on_go_receiver(self, pos: int) -> None:
+        if self.play is None:
+            return
+        fielder, _ = parse_ground_out(self.play.notation)
+        if fielder:
+            self.play.notation = build_ground_out(fielder, str(pos))
             self._emit()
 
     def _on_base(self, base: int) -> None:
@@ -841,7 +947,9 @@ class PlayEditor(QFrame):
             self.count_complete.emit(result)
 
     def _show_count_status(self) -> None:
-        self.count_status.setText(f"{COUNT_RESULTS[self._pending_count]} en {self._remaining} s")
+        what = i18n.tr(COUNT_RESULTS[self._pending_count])
+        self.count_status.setText(f"{what} {'in' if i18n.language() == i18n.EN else 'en'} "
+                                  f"{self._remaining} s")
 
     def _stop_count(self) -> None:
         self._count_timer.stop()

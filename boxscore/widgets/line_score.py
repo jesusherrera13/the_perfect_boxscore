@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QButtonGroup,
     QColorDialog,
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from boxscore import i18n
 from boxscore.models import DEFAULT_TEAM_COLORS, TeamGame
 from boxscore.widgets.bases import BasesWidget
 from boxscore.widgets.count_control import OUT_COLOR, Circles
@@ -77,10 +79,12 @@ class LineScoreHeader(QFrame):
     team_color_changed = Signal()
     errors_changed = Signal()
     new_game_requested = Signal()
+    language_changed = Signal(str)  # "es" / "en", al elegirlo en el selector
     # Abrir la ventana compacta para OBS en un modo: "linescore", "score" o "slim".
     scoreboard_requested = Signal(str)
     # Vista previa del PDF: True = Scorecard (con entradas), False = Scoreboard (sin ellas).
     pdf_requested = Signal(bool)
+    glossary_requested = Signal()
 
     def __init__(self, away: TeamGame, home: TeamGame, parent: QWidget | None = None):
         super().__init__(parent)
@@ -92,13 +96,25 @@ class LineScoreHeader(QFrame):
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(6)
+        # Idioma de las etiquetas y de la nomenclatura, arriba de los nombres.
+        self.language_combo = QComboBox(objectName="languageCombo")
+        for lang, text in i18n.LANGUAGES.items():
+            self.language_combo.addItem(text, lang)
+        self.language_combo.setCurrentIndex(self.language_combo.findData(i18n.language()))
+        self.language_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        i18n.bind(self.language_combo,
+                  "Idioma de las etiquetas y de la nomenclatura de las estadísticas", "setToolTip")
+        self.language_combo.currentIndexChanged.connect(
+            lambda _: self.language_changed.emit(self.language_combo.currentData()))
+        grid.addWidget(self.language_combo, 0, 1, Qt.AlignmentFlag.AlignLeft)
         for i, text in enumerate(TOTALS):
-            grid.addWidget(self._total_cell(text, "colHeader"), 0, 3 + i)
+            grid.addWidget(i18n.bind(self._total_cell("", "colHeader"), text, kind="code"),
+                           0, 3 + i)
         self.rows: dict[str, dict] = {}
         for row, (key, team) in enumerate(self.teams.items(), start=1):
-            caption = QLabel(TEAM_CAPTIONS[key], objectName="teamCaption")
+            caption = i18n.bind(QLabel(objectName="teamCaption"), TEAM_CAPTIONS[key])
             name = QLineEdit(team.name, objectName="teamName")
-            name.setPlaceholderText(NAME_PLACEHOLDERS[key])
+            i18n.bind(name, NAME_PLACEHOLDERS[key], "setPlaceholderText")
             # Sin mínimo, en la vista completa (columna angosta) se recorta el nombre.
             name.setMinimumWidth(NAME_MIN_WIDTH)
             name.setToolTip("Al salir del campo (o con Enter) el nombre se capitaliza y se aplica")
@@ -128,6 +144,9 @@ class LineScoreHeader(QFrame):
         self.pdf_scorecard_button = _icon_button(
             "pdf_scorecard", "Scorecard: vista previa del PDF con la casilla de cada entrada")
         self.pdf_scorecard_button.clicked.connect(lambda: self.pdf_requested.emit(True))
+        self.glossary_button = _icon_button(
+            "glossary", "Glosario: vista previa del PDF con las abreviaturas de las jugadas")
+        self.glossary_button.clicked.connect(self.glossary_requested)
         self.new_game_button = _icon_button(
             "new_game", "Nuevo juego: borrar el partido actual y empezar uno en blanco",
             NEW_GAME_COLOR)
@@ -175,7 +194,8 @@ class LineScoreHeader(QFrame):
                 next(m for m, b in self.obs_buttons.items() if b is btn)
             )
         )
-        for group in ((self.pdf_scoreboard_button, self.pdf_scorecard_button),
+        for group in ((self.pdf_scoreboard_button, self.pdf_scorecard_button,
+                       self.glossary_button),
                       (self.new_game_button,)):
             buttons.addSpacing(4)
             buttons.addWidget(_separator())
@@ -183,6 +203,7 @@ class LineScoreHeader(QFrame):
             for btn in group:
                 buttons.addWidget(btn)
         buttons.addStretch(1)
+        self._buttons = buttons
 
         # Vista completa, una sola fila: equipos y R/H/E │ cuenta sobre los
         # botones (OBS, PDF). Vista compacta: los botones, debajo del marcador.
@@ -230,6 +251,12 @@ class LineScoreHeader(QFrame):
             circles.value = value
             circles.update()
 
+    def set_language(self, lang: str) -> None:
+        """Marca el idioma en el selector (sin avisar)."""
+        self.language_combo.blockSignals(True)
+        self.language_combo.setCurrentIndex(max(self.language_combo.findData(lang), 0))
+        self.language_combo.blockSignals(False)
+
     def set_compact(self, compact: bool) -> None:
         """Vista compacta: los botones (OBS, PDF, nuevo juego) en una fila
         debajo del marcador; completa: a la derecha."""
@@ -239,6 +266,15 @@ class LineScoreHeader(QFrame):
         else:
             self._layout.addLayout(self._controls, 0, 2)
         self._divider.setVisible(not compact)
+
+    def add_view_button(self, button: QPushButton) -> None:
+        """Pone el botón de vista compacta / completa enseguida de "Nuevo juego",
+        separado por una línea."""
+        at = self._buttons.indexOf(self.new_game_button) + 1
+        for item in (button, _separator()):
+            self._buttons.insertWidget(at, item)
+        self._buttons.insertSpacing(at + 1, 4)
+        self._buttons.insertSpacing(at, 4)
 
     def set_team_color(self, key: str, color: str) -> None:
         self.teams[key].color = QColor(color).name()
@@ -269,7 +305,7 @@ class LineScoreHeader(QFrame):
 
     def _pick_color(self, key: str) -> None:
         team = self.teams[key]
-        name = team.name or TEAM_CAPTIONS[key]
+        name = team.name or i18n.tr(TEAM_CAPTIONS[key])
         color = QColorDialog.getColor(QColor(team_color(team, key)), self, f"Color de {name}")
         if color.isValid():
             self.set_team_color(key, color.name())
