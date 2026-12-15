@@ -568,7 +568,7 @@ def test_help_menu_about(app, tmp_path, monkeypatch):
 
     window = MainWindow(None)
     assert window.windowTitle() == "The Perfect Boxscore"
-    menus = [a.text() for a in window.menuBar().actions()]
+    menus = [a.text() for a in window.menuBar().actions() if a.isVisible()]
     assert menus == ["Archivo", "Ayuda"]
     assert window.about_action.text() == "Acerca de"
     monkeypatch.setattr(app_info, "BUILD_DATE", "16/11/2026")

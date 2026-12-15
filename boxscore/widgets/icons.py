@@ -234,7 +234,35 @@ def _pencil(p: QPainter, color: QColor) -> None:
     p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
 
+def _more(p: QPainter, color: QColor) -> None:
+    """Menú del renglón: tres puntos en vertical (⋮)."""
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    for y in (14, 32, 50):
+        p.drawEllipse(QPointF(32, y), 5.5, 5.5)
+
+
+def _plus(p: QPainter, color: QColor) -> None:
+    p.setPen(QPen(color, 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawLine(QPointF(32, 12), QPointF(32, 52))
+    p.drawLine(QPointF(12, 32), QPointF(52, 32))
+
+
+def _players(p: QPainter, color: QColor) -> None:
+    """Roster: dos jugadores (cabeza y hombros)."""
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    for x, y, scale in ((45, 20, 0.8), (24, 22, 1.0)):
+        body = QPainterPath()
+        body.addEllipse(QPointF(x, y), 10 * scale, 10 * scale)
+        body.addRoundedRect(QRectF(x - 18 * scale, y + 14 * scale, 36 * scale, 20 * scale), 9, 9)
+        p.drawPath(body)
+
+
 _DRAW = {
+    "more": _more,
+    "plus": _plus,
+    "players": _players,
     "stats": _stats,
     "new_game": _new_game,
     "pdf_scoreboard": _pdf_scoreboard,
@@ -271,7 +299,7 @@ def _pixmap(kind: str, color: str) -> QPixmap:
 
 
 def make_icon(kind: str, color: str) -> QIcon:
-    """Icono ``kind`` ("clear", "undo", "redo", "prev", "next", "up", "down", "swap", "remove", "edit", "left", "right", "stats", "compact", "expand") en ``color``; gris al deshabilitarse."""
+    """Icono ``kind`` ("clear", "undo", "redo", "prev", "next", "up", "down", "swap", "remove", "edit", "left", "right", "stats", "compact", "expand", "more", "plus", "players") en ``color``; gris al deshabilitarse."""
     icon = QIcon()
     icon.addPixmap(_pixmap(kind, color), QIcon.Mode.Normal)
     icon.addPixmap(_pixmap(kind, DISABLED_COLOR), QIcon.Mode.Disabled)

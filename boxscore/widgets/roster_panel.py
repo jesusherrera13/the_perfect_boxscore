@@ -84,7 +84,7 @@ class RosterEditDialog(QDialog):
         index = self.position.findData(entry.position_id)
         self.position.setCurrentIndex(max(index, 0))
 
-        form = QFormLayout()
+        self.form = form = QFormLayout()
         form.addRow(i18n.tr("Nombre"), self.first_name)
         form.addRow(i18n.tr("Apellido paterno"), self.last_name)
         form.addRow(i18n.tr("Apellido materno"), self.second_last_name)

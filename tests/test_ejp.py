@@ -236,7 +236,7 @@ def logged_window(tmp_path, monkeypatch):
 
 def test_file_menu_is_first_with_login(app):
     window = MainWindow()
-    menus = [a.text() for a in window.menuBar().actions()]
+    menus = [a.text() for a in window.menuBar().actions() if a.isVisible()]
     assert menus == ["Archivo", "Ayuda"]
     assert window.login_action.text() == "Login…"
     assert not window.selector.isVisibleTo(window)

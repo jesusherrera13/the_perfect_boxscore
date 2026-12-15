@@ -218,3 +218,43 @@ QTableWidget#rosterTable { font-size: 9pt; }
 QPushButton#rosterEditButton { padding: 4px 10px; }
 QPushButton#rosterReload { padding: 4px 10px; }
 QLabel#rosterSeason { color: #f5c46b; background: transparent; font-size: 9pt; }
+/* Jugadores, Equipos y Calendario */
+QLabel#crudTitle { font-size: 16pt; font-weight: bold; color: #ffffff; }
+QLabel#crudNote { color: #9aa3ad; background: transparent; }
+QLabel#formError { color: #f87171; background: transparent; }
+QLabel#formPhoto { background: #262d36; color: #9aa3ad; border-radius: 4px; }
+#crudWindow QLineEdit#crudSearch, #crudWindow QComboBox { padding: 4px 6px; }
+QTableWidget#crudTable { font-size: 9pt; border-radius: 6px; }
+#crudTable::item { padding: 0 6px; border-bottom: 1px solid #242c35; }
+#crudTable QWidget#crudCell { background: transparent; }
+QToolButton#crudRowButton { background: transparent; border: none; border-radius: 12px; padding: 4px; }
+QToolButton#crudRowButton:hover { background: #34404e; }
+QPushButton#crudActions { background: #4f8cff; border-color: #4f8cff; color: #ffffff; font-weight: bold; padding: 5px 22px 5px 12px; }
+QPushButton#crudActions:hover { background: #6a9dff; }
+QPushButton#crudActions::menu-indicator { subcontrol-position: right center; subcontrol-origin: padding; right: 8px; image: url({ICONS}/arrow_down.svg); width: 8px; height: 5px; }
+QListWidget#availableList { background: #1a2027; alternate-background-color: #1f262e; border: none; border-radius: 6px; }
+QListWidget#availableList::item { padding: 6px 8px; }
+QListWidget#availableList::item:selected { background: #24344d; color: #ffffff; }
+QPushButton#addRelieverButton:disabled { color: #4a5563; border-color: #2b333c; background: #1f262e; }
+#crudTable QLabel#crudGroup { background: #2a3543; color: #ffffff; font-weight: bold; padding: 0 8px; }
+QDialog QDateEdit, QDialog QTimeEdit, QDialog QPlainTextEdit {
+    background: #262d36;
+    border: 1px solid #39424d;
+    border-radius: 4px;
+    padding: 2px 4px;
+}
+QDialog QDateEdit:focus, QDialog QTimeEdit:focus { border-color: #4f8cff; }
+QDialog QTimeEdit::up-button, QDialog QTimeEdit::down-button { subcontrol-origin: border; width: 14px; border: none; background: #2f3843; }
+QDialog QTimeEdit::up-button { subcontrol-position: top right; }
+QDialog QTimeEdit::down-button { subcontrol-position: bottom right; }
+QDialog QTimeEdit::up-arrow { image: url({ICONS}/arrow_up.svg); width: 8px; height: 5px; }
+QDialog QTimeEdit::down-arrow { image: url({ICONS}/arrow_down.svg); width: 8px; height: 5px; }
+QDialog QDateEdit::drop-down { subcontrol-origin: border; subcontrol-position: center right; width: 20px; border: none; background: #2f3843; }
+QDialog QDateEdit::down-arrow { image: url({ICONS}/arrow_down.svg); width: 8px; height: 5px; }
+QDialog QCheckBox::indicator { width: 12px; height: 12px; border: 1px solid #7d8794; border-radius: 3px; background: transparent; }
+QDialog QCheckBox::indicator:checked { background: #4f8cff; border-color: #4f8cff; }
+QMenu { border: 1px solid #39424d; padding: 4px 0; }
+QMenu::item { padding: 6px 22px 6px 8px; }
+QMenu::item:selected { background: #24344d; }
+QMenu::icon { padding-left: 10px; }
+QMenu::separator { height: 1px; background: #2b333c; margin: 4px 0; }

@@ -4,6 +4,11 @@ La app se identifica con el encabezado ``X-Client: the-perfect-boxscore``; el
 login (usuario o correo + contraseña) devuelve un token de Sanctum que se manda
 como ``Authorization: Bearer`` en las demás consultas.
 
+Las ventanas Jugadores, Equipos y Calendario usan las mismas rutas que el panel
+de administración del sitio (``/api/players``, ``/api/teams`` y
+``/api/tournaments/*``), con el token de la app y las mismas reglas: cada
+usuario ve y cambia sólo lo suyo; los administradores, todo.
+
 La URL base se puede cambiar con la variable de entorno ``PBS_API_URL`` (por
 ejemplo ``http://127.0.0.1:8000/api`` para el backend local).
 """
@@ -22,6 +27,7 @@ from boxscore.app_info import APP_NAME, APP_VERSION, SITE_URL
 CLIENT_HEADER = "X-Client"
 CLIENT_ID = "the-perfect-boxscore"
 TIMEOUT_S = 15
+USER_AGENT = f"{APP_NAME.replace(' ', '')}/{APP_VERSION}"
 
 
 def default_base_url() -> str:
@@ -302,6 +308,119 @@ class TeamRoster:
                    str(movement.get("movement") or "") if isinstance(movement, dict) else "")
 
 
+def _owner(d: dict) -> str:
+    return str((d.get("user") or {}).get("name") or "")
+
+
+@dataclass
+class CatalogPlayer:
+    """Jugador del catálogo del usuario (ventana Jugadores)."""
+
+    id: int
+    first_name: str
+    last_name: str = ""
+    second_last_name: str = ""
+    curp: str = ""
+    birthdate: str = ""       # AAAA-MM-DD
+    is_active: bool = True
+    owner: str = ""
+    photo_url: str = ""
+
+    @classmethod
+    def from_dict(cls, d: dict) -> CatalogPlayer:
+        return cls(int(d["id"]), str(d.get("first_name") or ""), str(d.get("last_name") or ""),
+                   str(d.get("second_last_name") or ""), str(d.get("curp") or ""),
+                   str(d.get("birthdate") or "")[:10], bool(d.get("is_active", True)),
+                   _owner(d), str(d.get("photo_url") or ""))
+
+    @property
+    def name(self) -> str:
+        return " ".join(p for p in (self.first_name, self.last_name, self.second_last_name) if p)
+
+
+@dataclass
+class CatalogTeam:
+    """Equipo del catálogo del usuario (ventana Equipos)."""
+
+    id: int
+    name: str
+    short_name: str = ""
+    abbreviation: str = ""
+    is_active: bool = True
+    owner: str = ""
+
+    @classmethod
+    def from_dict(cls, d: dict) -> CatalogTeam:
+        return cls(int(d["id"]), str(d.get("name") or ""), str(d.get("short_name") or ""),
+                   str(d.get("abbreviation") or ""), bool(d.get("is_active", True)), _owner(d))
+
+
+@dataclass
+class ScheduledGame:
+    """Partido del calendario del torneo (ventana Calendario)."""
+
+    id: int
+    game_number: int
+    matchday: int
+    round: int
+    series: int
+    series_game: int
+    away: CatalogTeam
+    home: CatalogTeam
+    scheduled_at: str = ""    # AAAA-MM-DD HH:MM
+    status: str = "scheduled"
+    away_score: int | None = None
+    home_score: int | None = None
+
+    @classmethod
+    def from_dict(cls, d: dict) -> ScheduledGame:
+        def opt(key):
+            return None if d.get(key) is None else int(d[key])
+        return cls(int(d["id"]), opt("game_number") or 0, opt("matchday") or 0, opt("round") or 0,
+                   opt("series") or 0, opt("series_game") or 0,
+                   CatalogTeam.from_dict(d["away_team"]), CatalogTeam.from_dict(d["home_team"]),
+                   str(d.get("scheduled_at") or "")[:16], str(d.get("status") or "scheduled"),
+                   opt("away_score"), opt("home_score"))
+
+    @property
+    def date(self) -> str:
+        return self.scheduled_at[:10]
+
+    @property
+    def time(self) -> str:
+        return self.scheduled_at[11:16]
+
+    @property
+    def has_score(self) -> bool:
+        return self.away_score is not None or self.home_score is not None
+
+
+@dataclass
+class ImportRow:
+    """Renglón de la vista previa de una carga desde Excel."""
+
+    row: str
+    action: str               # create, update, unchanged o skip
+    errors: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> ImportRow:
+        return cls(str(d.get("row") or ""), str(d.get("action") or ""),
+                   [str(e) for e in d.get("errors") or []])
+
+
+@dataclass
+class ImportResult:
+    created: int = 0
+    updated: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> ImportResult:
+        return cls(int(d.get("created") or 0), int(d.get("updated") or 0),
+                   [str(e) for e in d.get("errors") or []])
+
+
 @dataclass
 class Session:
     token: str
@@ -323,17 +442,28 @@ class EjpClient:
         return self.session is not None
 
     def _request(self, method: str, path: str, body: dict | None = None,
-                 files: dict[str, tuple[str, bytes, str]] | None = None) -> dict:
-        """``files``: {campo: (nombre, bytes, tipo)} se manda como multipart/form-data."""
+                 files: dict[str, tuple[str, bytes, str]] | None = None):
+        """Respuesta JSON de la API (ver ``_send``)."""
+        raw = self._send(method, path, body, files)
+        try:
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            raise ApiError("El servidor respondió algo que no es JSON.") from None
+
+    def _send(self, method: str, path: str, body: dict | None = None,
+              files: dict[str, tuple[str, bytes, str]] | None = None) -> bytes:
+        """``files``: {campo: (nombre, bytes, tipo)} se manda como multipart/form-data
+        (junto con los campos de ``body``)."""
         headers = {
             "Accept": "application/json",
-            "User-Agent": f"{APP_NAME.replace(' ', '')}/{APP_VERSION}",
+            "User-Agent": USER_AGENT,
             CLIENT_HEADER: CLIENT_ID,
         }
         data = None
         if files:
             boundary = f"----PerfectBoxscore{uuid.uuid4().hex}"
-            parts = []
+            parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                     f'{value}\r\n'.encode() for name, value in (body or {}).items()]
             for field_name, (file_name, content, content_type) in files.items():
                 parts.append(
                     f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; '
@@ -350,16 +480,12 @@ class EjpClient:
                                      method=method)
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
-                raw = resp.read()
+                return resp.read()
         except urllib.error.HTTPError as exc:
             raise ApiError(self._error_message(exc), exc.code) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             raise ApiError(f"No se pudo conectar con {self.base_url}:\n{reason}") from None
-        try:
-            return json.loads(raw.decode("utf-8")) if raw else {}
-        except ValueError:
-            raise ApiError("El servidor respondió algo que no es JSON.") from None
 
     def _error_message(self, exc: urllib.error.HTTPError) -> str:
         message = ""
@@ -467,6 +593,89 @@ class EjpClient:
         el roster que queda (sin posiciones)."""
         return TeamRoster.from_dict(self._request(
             "DELETE", f"{self._roster_path(tournament_id, team_id)}/{int(player_id)}"))
+
+    # ------------------------------------------- catálogos (menús con sesión)
+    def players(self) -> list[CatalogPlayer]:
+        return [CatalogPlayer.from_dict(p) for p in self._request("GET", "/players")]
+
+    def create_player(self, values: dict) -> CatalogPlayer:
+        return CatalogPlayer.from_dict(self._request("POST", "/players", values))
+
+    def update_player(self, player_id: int, changes: dict) -> CatalogPlayer:
+        return CatalogPlayer.from_dict(self._request("PUT", f"/players/{int(player_id)}", changes))
+
+    def delete_player(self, player_id: int) -> None:
+        self._request("DELETE", f"/players/{int(player_id)}")
+
+    def download(self, url: str) -> bytes:
+        """Archivo público del sitio (la foto de un jugador); va sin el token."""
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+                return resp.read()
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise ApiError(f"No se pudo descargar la foto:\n{exc}") from None
+
+    def teams(self) -> list[CatalogTeam]:
+        return [CatalogTeam.from_dict(t) for t in self._request("GET", "/teams")]
+
+    def create_team(self, values: dict) -> CatalogTeam:
+        return CatalogTeam.from_dict(self._request("POST", "/teams", values))
+
+    def update_team(self, team_id: int, changes: dict) -> CatalogTeam:
+        return CatalogTeam.from_dict(self._request("PUT", f"/teams/{int(team_id)}", changes))
+
+    def delete_team(self, team_id: int) -> None:
+        self._request("DELETE", f"/teams/{int(team_id)}")
+
+    def template(self, catalog: str) -> bytes:
+        """Plantilla de Excel del catálogo ("players" o "teams")."""
+        return self._send("GET", f"/{catalog}/template")
+
+    def _import_file(self, path: str, file_name: str, content: bytes, options: dict) -> dict:
+        return self._request("POST", path, options,
+                             files={"file": (file_name, content, "application/octet-stream")})
+
+    def preview_players_import(self, file_name: str, content: bytes,
+                               skip_identity: bool = False) -> list[ImportRow]:
+        """Lo que haría la carga de jugadores, renglón por renglón (no guarda nada).
+        ``skip_identity``: no exige CURP ni fecha de nacimiento."""
+        data = self._import_file("/players/import/preview", file_name, content,
+                                 {"skip_identity_validation": int(skip_identity)})
+        return [ImportRow.from_dict(r) for r in data.get("rows", [])]
+
+    def import_players(self, file_name: str, content: bytes,
+                       skip_identity: bool = False) -> ImportResult:
+        return ImportResult.from_dict(self._import_file(
+            "/players/import", file_name, content, {"skip_identity_validation": int(skip_identity)}))
+
+    def import_teams(self, file_name: str, content: bytes) -> ImportResult:
+        return ImportResult.from_dict(self._import_file("/teams/import", file_name, content, {}))
+
+    def tournament_teams(self, tournament_id: int) -> list[CatalogTeam]:
+        """Equipos inscritos en el torneo."""
+        return [CatalogTeam.from_dict(t)
+                for t in self._request("GET", f"/tournaments/{int(tournament_id)}/teams")]
+
+    def available_players(self, tournament_id: int, team_id: int) -> list[CatalogPlayer]:
+        """Jugadores activos que no están en el roster de ningún equipo del torneo."""
+        data = self._request("GET", f"/tournaments/{int(tournament_id)}/teams/{int(team_id)}/players")
+        return [CatalogPlayer.from_dict(p) for p in data.get("available", [])]
+
+    def add_roster_players(self, tournament_id: int, team_id: int, player_ids: list[int]) -> None:
+        """Da de alta jugadores en el roster del equipo (queda en la bitácora del sitio)."""
+        self._request("POST", f"/tournaments/{int(tournament_id)}/teams/{int(team_id)}/players",
+                      {"player_ids": [int(p) for p in player_ids]})
+
+    def schedule(self, tournament_id: int) -> list[ScheduledGame]:
+        """Calendario del torneo, por jornada y fecha."""
+        data = self._request("GET", f"/tournaments/{int(tournament_id)}/games")
+        games = [ScheduledGame.from_dict(g) for g in data.get("games", [])]
+        return sorted(games, key=lambda g: (g.matchday, g.scheduled_at, g.game_number))
+
+    def update_scheduled_game(self, tournament_id: int, game_id: int, values: dict) -> None:
+        """``values``: away_team_id, home_team_id, scheduled_at (AAAA-MM-DD HH:MM) y status."""
+        self._request("PUT", f"/tournaments/{int(tournament_id)}/games/{int(game_id)}", values)
 
     def save_game(self, game_id: int, payload: dict) -> GameDetail:
         """Guarda el scorecard (ver ``boxscore.ejp_sync.scorecard_payload``)."""

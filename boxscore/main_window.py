@@ -8,9 +8,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QBuffer,
     QEvent,
-    QIODevice,
     QObject,
     QPoint,
     QStandardPaths,
@@ -19,7 +17,7 @@ from PySide6.QtCore import (
     QUrl,
     Signal,
 )
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QImage, QKeySequence
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -35,22 +33,27 @@ from PySide6.QtWidgets import (
 
 from boxscore import i18n
 from boxscore.app_info import APP_NAME, APP_VERSION, DEFAULT_LOGIN_USER, SITE_URL, build_text
-from boxscore.ejp_api import ApiError, EjpClient, GameDetail
+from boxscore.ejp_api import ApiError, EjpClient, GameDetail, Tournament
 from boxscore.ejp_sync import game_team, lineup_problems, scorecard_payload
 from boxscore.models import TeamGame
 from boxscore.pdf_export import default_file_name, export_glossary, export_pdf, glossary_file_name
+from boxscore.photos import PHOTO_UPLOAD_SIZE, photo_bytes
 from boxscore.scorecard import game_situation, pending_cell
 from boxscore.rosters import FILE_NAME as ROSTERS_FILE, RosterStore
 from boxscore.storage import GameStorage, SavedGame, current_cell
+from boxscore.widgets.crud_window import CrudWindow
 from boxscore.widgets.game_selector import GameSelector, GameStatsDialog
 from boxscore.widgets.line_score import DEFAULT_SCOREBOARD_MODE, LineScoreHeader
 from boxscore.widgets.lineup_table import LineupPanel
 from boxscore.widgets.login_dialog import LoginDialog
 from boxscore.widgets.pdf_preview import PdfPreviewWindow
+from boxscore.widgets.players_window import PlayersWindow
+from boxscore.widgets.schedule_window import ScheduleWindow
 from boxscore.widgets.scoreboard_window import ScoreboardWindow
 from boxscore.widgets.pitching_table import PitchingPanel
 from boxscore.widgets.roster_panel import RosterPanel
 from boxscore.widgets.scorecard_window import BATTING_VIEW, ROSTER_VIEW, ScorecardWindow
+from boxscore.widgets.teams_window import TeamsWindow
 
 AWAY_TAB, HOME_TAB = 0, 1
 
@@ -58,22 +61,6 @@ AWAY_TAB, HOME_TAB = 0, 1
 SAVE_DELAY_MS = 300  # agrupa ráfagas de cambios en una sola escritura
 SYNC_DELAY_MS = 1500  # y en un solo envío a eljuegoperfecto.com
 PHOTO_RETRY_MS = 30_000  # reintento de las fotos que no se pudieron enviar
-
-
-def photo_bytes(path: str, size: tuple[int, int]) -> bytes | None:
-    """Foto recortada al centro al tamaño ``size`` (vertical), en JPEG."""
-    image = QImage(path)
-    if image.isNull():
-        return None
-    width, height = size
-    scaled = image.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                          Qt.TransformationMode.SmoothTransformation)
-    x, y = (scaled.width() - width) // 2, (scaled.height() - height) // 2
-    cropped = scaled.copy(x, y, width, height)
-    buffer = QBuffer()
-    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-    cropped.save(buffer, "JPEG", 90)
-    return bytes(buffer.data())
 
 
 class MainWindow(QMainWindow):
@@ -108,6 +95,17 @@ class MainWindow(QMainWindow):
         self.file_menu.addSeparator()
         self.quit_action = self.file_menu.addAction("Salir", self.close)
         self.quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        # Catálogos del usuario en eljuegoperfecto.com (sólo con sesión).
+        self.players_action = i18n.bind(self.menuBar().addAction(""), "Jugadores")
+        self.players_action.triggered.connect(lambda *_: self.show_players())
+        self.teams_action = i18n.bind(self.menuBar().addAction(""), "Equipos")
+        self.teams_action.triggered.connect(lambda *_: self.show_teams())
+        self.schedule_action = i18n.bind(self.menuBar().addAction(""), "Calendario")
+        self.schedule_action.triggered.connect(lambda *_: self.show_schedule())
+        self.catalog_actions = (self.players_action, self.teams_action, self.schedule_action)
+        for action in self.catalog_actions:
+            action.setVisible(False)
+        self._tournaments: list[Tournament] = []
         help_menu = self.menuBar().addMenu("Ayuda")
         self.about_action = help_menu.addAction("Acerca de", self.show_about)
 
@@ -394,7 +392,10 @@ class MainWindow(QMainWindow):
         self.logout_action.setVisible(logged)
         self.logout_action.setEnabled(logged)
         self.selector.setVisible(logged)
+        for action in self.catalog_actions:
+            action.setVisible(logged)
         if not logged:
+            self._tournaments = []
             self.selector.set_tournaments([])
             self._game_detail = None
             self._sync_timer.stop()
@@ -408,6 +409,54 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(0, self.refresh_season)
         self._show_season()
         self._update_title()
+        self._refresh_roster_view()
+
+    # ---------------------------------------- Jugadores, Equipos y Calendario
+    def show_players(self) -> None:
+        self._open_catalog(PlayersWindow(self.client, self))
+
+    def show_teams(self) -> None:
+        self._open_catalog(TeamsWindow(self.client, self, self._tournaments,
+                                       self._catalog_tournament()))
+
+    def show_schedule(self) -> None:
+        """Calendario del torneo elegido arriba (o del primero si no hay)."""
+        if self._sync_timer.isActive():  # que el sitio tenga lo último antes de editar
+            self._sync_timer.stop()
+            self.flush_sync()
+        window = ScheduleWindow(self.client, self, self._tournaments, self._catalog_tournament(),
+                                self._game_ref[1])
+        self._open_catalog(window)
+
+    def _catalog_tournament(self) -> int | None:
+        return self.selector.tournament_id() or self._game_ref[0]
+
+    def _open_catalog(self, window: CrudWindow) -> None:
+        """Abre la ventana; si se guardó algo, se vuelven a consultar los partidos
+        y los rosters que usa el scorecard."""
+        if window.reload():
+            window.exec()
+        window.deleteLater()
+        if self.client.session is None:  # la sesión expiró
+            self._set_logged_in(False)
+        elif window.changed:
+            self._reload_site_data(getattr(window, "open_game_changed", False))
+
+    def _reload_site_data(self, reload_game: bool = False) -> None:
+        game_id = self._game_ref[1]
+        if reload_game and game_id is not None:  # cambiaron los equipos del partido abierto
+            self._sync_timer.stop()
+            detail = self._api(self.client.game, game_id)
+            if detail is not None:
+                self._game_detail = detail
+                self.load_game(detail)
+        else:
+            self._game_detail = None
+        tournament_id = self.selector.tournament_id()
+        if tournament_id is not None:
+            self.select_tournament(tournament_id, keep_game=self.selector.game_id())
+        for panel in (self.away_roster, self.home_roster):
+            panel._loaded_key = None  # la pestaña Roster se vuelve a consultar
         self._refresh_roster_view()
 
     # ---------------------------------------------------------------- roster
@@ -446,6 +495,7 @@ class MainWindow(QMainWindow):
         tournaments = self._api(self.client.tournaments)
         if tournaments is None:
             return
+        self._tournaments = tournaments
         tournament_id, game_id = self._game_ref
         known = tournament_id in {t.id for t in tournaments}
         self.selector.set_tournaments(tournaments, tournament_id if known else None)
@@ -728,7 +778,7 @@ class MainWindow(QMainWindow):
             self.sync()
 
     # Fotos del jugador: se suben recortadas a vertical y reducidas (el sitio las guarda en WebP).
-    PHOTO_UPLOAD_SIZE = (540, 660)       # perfil (vista Juego)
+    PHOTO_UPLOAD_SIZE = PHOTO_UPLOAD_SIZE  # perfil (vista Juego)
     CARD_UPLOAD_SIZE = (600, 840)        # tarjeta de temporada (vista Temporada)
     PHOTO_KINDS = ("photo", "card")
 

@@ -21,6 +21,7 @@ escribe en español los comentarios, docstrings y mensajes de la app.
 | PDF (Scorecard, Scoreboard, Glosario) | `boxscore/pdf_export.py` |
 | Iconos (dibujados con QPainter, sin archivos) | `boxscore/widgets/icons.py` (`make_icon`) |
 | Idiomas | `boxscore/i18n.py` |
+| Menús Jugadores, Equipos (con roster) y Calendario | `boxscore/widgets/players_window.py`, `teams_window.py`, `schedule_window.py`; la base es `crud_window.py` (`CrudWindow`). Usan las rutas web de EJPMX (`/api/players`, `/api/teams`, `/api/tournaments/*`), no `/api/boxscore/*` |
 
 ## Idiomas (i18n)
 
