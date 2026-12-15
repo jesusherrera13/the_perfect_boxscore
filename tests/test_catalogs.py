@@ -366,9 +366,12 @@ def test_changing_teams_of_a_played_or_open_game_asks_first(app):
 def test_menus_only_with_session_and_translated(app, tmp_path, monkeypatch):
     window, _ = logged_window(tmp_path, monkeypatch)
     visible = lambda: [a.text() for a in window.menuBar().actions() if a.isVisible()]  # noqa: E731
-    assert visible() == ["Archivo", "Jugadores", "Equipos", "Calendario", "Ayuda"]
+    modules = lambda: [a.text() for a in window.modules_menu.actions()]  # noqa: E731
+    assert visible() == ["Archivo", "Módulos", "Ayuda"]
+    assert modules() == ["Jugadores", "Equipos", "Calendario"]
     i18n.set_language(i18n.EN)
-    assert visible()[1:4] == ["Players", "Teams", "Schedule"]
+    assert visible()[1] == "Modules"
+    assert modules() == ["Players", "Teams", "Schedule"]
     window.logout()
     assert visible() == ["Archivo", "Ayuda"]
     window.close()
@@ -410,5 +413,5 @@ def test_expired_session_closes_catalog(app, monkeypatch):
     monkeypatch.setattr(PlayersWindow, "_warn", lambda *_: None)
     monkeypatch.setattr(PlayersWindow, "exec", lambda self: pytest.fail("no debe abrirse"))
     window.show_players()
-    assert not window.players_action.isVisible() and window.login_action.isVisible()
+    assert not window.modules_menu.menuAction().isVisible() and window.login_action.isVisible()
     window.close()

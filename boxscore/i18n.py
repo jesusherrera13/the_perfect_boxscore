@@ -157,6 +157,7 @@ EN_TEXTS = {
     "Doble clic en un jugador para editarlo.": "Double-click a player to edit.",
     "Dar de baja del roster": "Release from roster",
     # Jugadores, Equipos y Calendario
+    "Módulos": "Modules",
     "Jugadores": "Players",
     "Equipos": "Teams",
     "Calendario": "Schedule",

@@ -95,16 +95,15 @@ class MainWindow(QMainWindow):
         self.file_menu.addSeparator()
         self.quit_action = self.file_menu.addAction("Salir", self.close)
         self.quit_action.setShortcut(QKeySequence.StandardKey.Quit)
-        # Catálogos del usuario en eljuegoperfecto.com (sólo con sesión).
-        self.players_action = i18n.bind(self.menuBar().addAction(""), "Jugadores")
+        # Módulos: catálogos del usuario en eljuegoperfecto.com (sólo con sesión).
+        self.modules_menu = i18n.bind(self.menuBar().addMenu(""), "Módulos", "setTitle")
+        self.players_action = i18n.bind(self.modules_menu.addAction(""), "Jugadores")
         self.players_action.triggered.connect(lambda *_: self.show_players())
-        self.teams_action = i18n.bind(self.menuBar().addAction(""), "Equipos")
+        self.teams_action = i18n.bind(self.modules_menu.addAction(""), "Equipos")
         self.teams_action.triggered.connect(lambda *_: self.show_teams())
-        self.schedule_action = i18n.bind(self.menuBar().addAction(""), "Calendario")
+        self.schedule_action = i18n.bind(self.modules_menu.addAction(""), "Calendario")
         self.schedule_action.triggered.connect(lambda *_: self.show_schedule())
-        self.catalog_actions = (self.players_action, self.teams_action, self.schedule_action)
-        for action in self.catalog_actions:
-            action.setVisible(False)
+        self.modules_menu.menuAction().setVisible(False)
         self._tournaments: list[Tournament] = []
         help_menu = self.menuBar().addMenu("Ayuda")
         self.about_action = help_menu.addAction("Acerca de", self.show_about)
@@ -392,8 +391,7 @@ class MainWindow(QMainWindow):
         self.logout_action.setVisible(logged)
         self.logout_action.setEnabled(logged)
         self.selector.setVisible(logged)
-        for action in self.catalog_actions:
-            action.setVisible(logged)
+        self.modules_menu.menuAction().setVisible(logged)
         if not logged:
             self._tournaments = []
             self.selector.set_tournaments([])
