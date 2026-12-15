@@ -126,7 +126,9 @@ def test_ground_out_builds_play_from_two_position_rows(app):
     panel.show()
     table, editor = panel.table, panel.editor
     table.set_current(table.team.lineup[0][0], 1)
-    assert editor.generic_notation.isVisible() and not editor.go_builder.isVisible()
+    # Sin jugada no se ve la anotación (ni corrido ni impulsadas).
+    assert not editor.notation_section.isVisible()
+    assert not editor.generic_notation.isHidden() and editor.go_builder.isHidden()
 
     press(editor, "GO")
     assert editor.go_builder.isVisible() and not editor.generic_notation.isVisible()
@@ -681,3 +683,46 @@ def test_out_on_base_tag_up(app):
     assert play_from_dict(play_to_dict(play)).tag_out_notation == "7-2"
     press(editor, "PK")                        # fue por revire: se quita el pisa y corre
     assert play.tag_out_notation == "" and not editor.tag_out_row.isVisible()
+
+
+def test_sections_follow_the_selected_play(app):
+    """Anotación, Corrido e Impulsadas solo se ven si la jugada los puede tener."""
+    panel = LineupPanel(TeamGame(name="X"))
+    panel.show()
+    table, editor = panel.table, panel.editor
+    table.set_current(table.team.lineup[0][0], 1)
+
+    def shown():
+        return (editor.notation_section.isVisible(), editor.running_row.isVisible(),
+                editor.rbi_row.isVisible())
+
+    assert shown() == (False, False, False)                        # sin jugada
+    expected = {
+        # jugada: (anotación, corrido, impulsadas)
+        "1B": (True, True, True), "HR": (True, False, True),
+        "BB": (False, True, True), "HBP": (False, True, True),
+        "K+": (False, True, False), "K": (False, False, False),
+        "GO": (True, False, True), "FO": (True, False, False), "LO": (True, False, False),
+        "DP": (True, False, False), "FC": (True, True, True), "ROE": (True, True, True),
+        "SF": (True, False, True), "SH": (True, False, True),
+    }
+    for result, flags in expected.items():
+        press(editor, result)
+        assert shown() == flags, result
+    assert editor.notation_caption.isVisible() == flags[0]
+    assert editor.rbi_caption.isVisible() == flags[2]
+
+    # Al cambiar a una jugada que no los admite, se borran CP y anotación.
+    press(editor, "HR")
+    press(editor, "8")
+    play = table.team.lineup[0][0].plays[1]
+    assert play.rbi == 1 and play.notation == "8"
+    press(editor, "K")
+    assert play.rbi == 0 and play.notation == "" and play.label() == "K"
+
+    # En la disposición en columna también.
+    editor.set_tall(True)
+    press(editor, "K")
+    assert shown() == (False, False, False)
+    press(editor, "2B")
+    assert shown() == (True, True, True)

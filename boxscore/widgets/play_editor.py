@@ -102,6 +102,12 @@ def ground_out_tip(code: str, group: str) -> str:
     return f"Rodado a {fielder}, tira a {FIELDERS[code[-1]]}: out en {BASE_OF_GROUP[group]}"
 # En estas jugadas la anotación es una secuencia (6-3, 4-6-3); en las demás, una ubicación.
 SEQUENCE_RESULTS = {"GO", "DP", "FC", "SH", "ROE"}
+# Jugadas con anotación de fildeo (a dónde fue la bola o quién la jugó). Sin
+# anotación: bases por bolas, golpe y ponches.
+NOTATION_RESULTS = {"1B", "IH", "2B", "3B", "HR", "GO", "FO", "LO", "DP", "FC", "ROE", "SF", "SH"}
+# Jugadas que pueden impulsar carreras. Sin CP: ponches, elevado y línea para
+# out (la carrera en un fly es FS) y doble play (regla 9.04(b)).
+RBI_RESULTS = {"1B", "IH", "2B", "3B", "HR", "BB", "IBB", "HBP", "GO", "FC", "ROE", "SF", "SH"}
 
 
 BUTTONS_PER_ROW = 6  # en columna (vista angosta): tope de botones por renglón
@@ -527,8 +533,10 @@ class PlayEditor(QFrame):
         box.addWidget(self.generic_notation)
         box.addWidget(self.go_builder)
         box.addWidget(self.ground_out_notation)
-        grid.addWidget(_caption("Anotación", "rowCaption"), 1, 0, top)
-        grid.addLayout(box, 1, 1)
+        self.notation_caption = _caption("Anotación", "rowCaption")
+        self.notation_section = _page(box)
+        grid.addWidget(self.notation_caption, 1, 0, top)
+        grid.addWidget(self.notation_section, 1, 1)
         # Corrido.
         self.running_caption = _caption("Corrido", "rowCaption")
         self.running_row = _page(_row(["Llegó a", *self._base_buttons, 8, self.out_on_base,
@@ -548,8 +556,10 @@ class PlayEditor(QFrame):
         grid.addWidget(self.tag_out_caption, 4, 0)
         grid.addWidget(self.tag_out_row, 4, 1)
         # Impulsadas.
-        grid.addWidget(_caption("Impulsadas", "rowCaption"), 5, 0)
-        grid.addLayout(_row(["RBI", *self._rbi_buttons]), 5, 1)
+        self.rbi_caption = _caption("Impulsadas", "rowCaption")
+        self.rbi_row = _page(_row(["RBI", *self._rbi_buttons]))
+        grid.addWidget(self.rbi_caption, 5, 0)
+        grid.addWidget(self.rbi_row, 5, 1)
         # Doble play (sin la sangría de la disposición en columna).
         self.dp_layout.setContentsMargins(0, 0, 0, 0)
         grid.addWidget(self.dp_caption, 6, 0)
@@ -610,7 +620,9 @@ class PlayEditor(QFrame):
         notation.addWidget(self.generic_notation)
         notation.addWidget(self.go_builder)
         notation.addWidget(self.ground_out_notation)
-        section(_caption("Anotación", "rowCaption"), notation)
+        self.notation_caption = _caption("Anotación", "rowCaption")
+        self.notation_section = _page(notation)
+        section(self.notation_caption, self.notation_section)
         self.running_caption = _caption("Corrido", "rowCaption")
         self.running_row = _page(_stacked(
             split_groups([("Llegó a", self._base_buttons)])
@@ -623,8 +635,9 @@ class PlayEditor(QFrame):
                           for of, btns in self._tag_buttons.items()])
             + [("", [self.tag_out_edit])]))
         section(self.tag_out_caption, self.tag_out_row)
-        section(_caption("Impulsadas", "rowCaption"),
-                _stacked(split_groups([("RBI", self._rbi_buttons)])))
+        self.rbi_caption = _caption("Impulsadas", "rowCaption")
+        self.rbi_row = _page(_stacked(split_groups([("RBI", self._rbi_buttons)])))
+        section(self.rbi_caption, self.rbi_row)
         section(self.dp_caption, self.dp_row)
         self.dp_out_row = _page(_stacked(
             split_groups([g for line in self._dp_out_lines for g in line])
@@ -761,9 +774,17 @@ class PlayEditor(QFrame):
         is_go, is_dp_batter = play.result == "GO", play.result == "DP"
         self.generic_notation.setVisible(not (is_go or is_dp_batter))
         self.go_builder.setVisible(is_go)
-        # Bateador out (K, ꓘ, RO, F, L, DP, FS, TS) o jonrón (llega a home solo):
-        # no hay corrido ni robos que anotar.
-        runs = not (batter_out or play.result == "HR")
+        # Sin jugada no hay nada que anotar. Bateador out (K, ꓘ, RO, F, L, DP, FS,
+        # TS) o jonrón (llega a home solo): no hay corrido ni robos que anotar.
+        runs = has_result and not (batter_out or play.result == "HR")
+        # Anotación e impulsadas: solo en las jugadas que las pueden tener (o si
+        # ya traen una, p. ej. de un partido de eljuegoperfecto.com).
+        notes = play.result in NOTATION_RESULTS or bool(play.notation)
+        self.notation_caption.setVisible(notes)
+        self.notation_section.setVisible(notes)
+        drives_in = play.result in RBI_RESULTS or play.rbi > 0
+        self.rbi_caption.setVisible(drives_in)
+        self.rbi_row.setVisible(drives_in)
         self.running_caption.setVisible(runs)
         self.running_row.setVisible(runs)
         self.ground_out_notation.setVisible(is_dp_batter)
@@ -796,7 +817,14 @@ class PlayEditor(QFrame):
     def _on_result(self, btn: QPushButton) -> None:
         if self.play is None:
             return
-        self.play.set_result(btn.property("code"))
+        code = btn.property("code")
+        self.play.set_result(code)
+        # Lo que la jugada nueva no admite se borra (si no, seguiría contando
+        # con el apartado oculto: p. ej. la CP de un HR cambiado a K).
+        if code not in RBI_RESULTS:
+            self.play.rbi = 0
+        if code not in NOTATION_RESULTS:
+            self.play.notation = ""
         self._emit()
 
     def _on_notation(self, text: str) -> None:
