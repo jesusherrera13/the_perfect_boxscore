@@ -49,7 +49,8 @@ from boxscore.widgets.login_dialog import LoginDialog
 from boxscore.widgets.pdf_preview import PdfPreviewWindow
 from boxscore.widgets.scoreboard_window import ScoreboardWindow
 from boxscore.widgets.pitching_table import PitchingPanel
-from boxscore.widgets.scorecard_window import PITCHING_VIEW, ScorecardWindow
+from boxscore.widgets.roster_panel import RosterPanel
+from boxscore.widgets.scorecard_window import BATTING_VIEW, ROSTER_VIEW, ScorecardWindow
 
 AWAY_TAB, HOME_TAB = 0, 1
 
@@ -151,8 +152,11 @@ class MainWindow(QMainWindow):
         self.editor_stack = QStackedWidget(objectName="editorStack")
         self.tabs.currentChanged.connect(self.editor_stack.setCurrentIndex)
         self.tabs.currentChanged.connect(lambda *_: QTimer.singleShot(0, self._align_editor))
-        # Lanzadores: no hay jugada que capturar (se oculta la captura).
+        # Lanzadores y Roster: no hay jugada que capturar (se oculta la captura).
         self.scorecard.view_changed.connect(lambda *_: self._refresh_editor_visibility())
+        # Roster: se consulta en el sitio al abrir la pestaña (o al cambiar de equipo).
+        self.scorecard.view_changed.connect(lambda *_: self._refresh_roster_view())
+        self.tabs.currentChanged.connect(lambda *_: self._refresh_roster_view())
         self.header: LineScoreHeader | None = None
         self.compact = False
         central = QWidget()
@@ -256,9 +260,17 @@ class MainWindow(QMainWindow):
         self.home_pitching = PitchingPanel(self.home, self.away)
         self.home_table.stats_changed.connect(self.away_pitching.refresh_stats)
         self.away_table.stats_changed.connect(self.home_pitching.refresh_stats)
+        # Roster de cada equipo en el torneo del sitio (editar y quitar jugadores).
+        self.away_roster = RosterPanel(self.away)
+        self.home_roster = RosterPanel(self.home)
+        for roster in (self.away_roster, self.home_roster):
+            roster.backend = self._roster_backend
+            roster.warn = self._roster_warn
+            roster.roster_changed.connect(self._on_roster_changed)
         self._apply_rosters()
         self.scorecard.set_panels(self.away_panel, self.home_panel,
-                                  self.away_pitching, self.home_pitching)
+                                  self.away_pitching, self.home_pitching,
+                                  self.away_roster, self.home_roster)
         while self.editor_stack.count():
             old = self.editor_stack.widget(0)
             self.editor_stack.removeWidget(old)
@@ -396,6 +408,39 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(0, self.refresh_season)
         self._show_season()
         self._update_title()
+        self._refresh_roster_view()
+
+    # ---------------------------------------------------------------- roster
+    def _roster_backend(self):
+        """Para la pestaña Roster: (cliente, torneo) o el texto de lo que falta."""
+        if self.client.session is None:
+            return i18n.tr("Inicia sesión (Archivo › Login…) para ver el roster.")
+        if self._game_ref[0] is None:
+            return i18n.tr("Elige un partido de eljuegoperfecto.com para ver el roster.")
+        return self.client, self._game_ref[0]
+
+    def _roster_warn(self, title: str, text: str) -> None:
+        if text:
+            QMessageBox.warning(self, title, text)
+        if self.client.session is None and self.logout_action.isVisible():  # la sesión expiró
+            self._set_logged_in(False)
+
+    def _refresh_roster_view(self) -> None:
+        """Si está abierta la pestaña Roster, consulta el roster del equipo activo."""
+        if self.scorecard.view != ROSTER_VIEW or not hasattr(self, "away_roster"):
+            return
+        panel = self.home_roster if self.tabs.currentIndex() == HOME_TAB else self.away_roster
+        QTimer.singleShot(0, panel.reload)
+
+    def _on_roster_changed(self, team_id: int, entries: list) -> None:
+        """Lo que se ve en la pestaña Roster queda también en los rosters guardados
+        (los que ofrecen el scorecard y los lanzadores)."""
+        name = next((t.name for t in (self.away, self.home) if t.team_id == team_id), "")
+        if team_id in self.rosters.teams:
+            name = self.rosters.teams[team_id]["name"] or name
+        self.rosters.update(team_id, name, [e.to_roster_player() for e in entries])
+        self._save_rosters()
+        self._apply_rosters()
 
     def load_tournaments(self) -> None:
         tournaments = self._api(self.client.tournaments)
@@ -438,6 +483,7 @@ class MainWindow(QMainWindow):
         self._game_detail = detail
         if self._game_ref[1] == detail.info.id:  # ya es el partido abierto
             self._apply_rosters()
+            self._refresh_roster_view()
             self.statusBar().showMessage("Rosters y estadísticas actualizados.", 6000)
             return
         if self._has_captured_data() and QMessageBox.question(
@@ -463,6 +509,7 @@ class MainWindow(QMainWindow):
         self._sync_timer.stop()
         self._last_pushed = self._sync_body()  # lo que se cargó ya está en el sitio
         self._set_sync_status("Sincronizado con eljuegoperfecto.com")
+        self._refresh_roster_view()
         loaded = len(detail.away.batting) + len(detail.home.batting)
         self.statusBar().showMessage(
             f"Partido cargado: {detail.info.label()}"
@@ -1006,7 +1053,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_editor_visibility(self) -> None:
         """La captura de la jugada solo se ve en la vista completa de Bateadores."""
-        full = not self.compact and self.scorecard.view != PITCHING_VIEW
+        full = not self.compact and self.scorecard.view == BATTING_VIEW
         self.editor_stack.setVisible(full)
         self.play_bar_stack.setVisible(full)
 

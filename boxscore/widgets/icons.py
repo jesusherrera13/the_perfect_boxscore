@@ -221,6 +221,19 @@ def _obs_slim(p: QPainter, color: QColor) -> None:
     p.drawEllipse(QPointF(51, 32), 3.5, 3.5)
 
 
+def _pencil(p: QPainter, color: QColor) -> None:
+    """Editar: lápiz en diagonal (cuerpo, punta y la línea que escribe)."""
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    body = QPolygonF([QPointF(42, 8), QPointF(56, 22), QPointF(24, 54), QPointF(10, 40)])
+    p.drawPolygon(body)
+    p.drawPolygon(QPolygonF([QPointF(8, 44), QPointF(20, 56), QPointF(4, 60)]))
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+    p.setPen(QPen(Qt.GlobalColor.black, 3))
+    p.drawLine(QPointF(36, 14), QPointF(50, 28))  # separa la goma del cuerpo
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+
 _DRAW = {
     "stats": _stats,
     "new_game": _new_game,
@@ -238,6 +251,7 @@ _DRAW = {
     "left": lambda p, c: _side(p, c, left=True),
     "right": lambda p, c: _side(p, c, left=False),
     "remove": _cross,
+    "edit": _pencil,
     "undo": _undo,
     "redo": lambda p, c: (p.translate(SIZE, 0), p.scale(-1, 1), _undo(p, c)),
     "clear": _broom,
@@ -257,7 +271,7 @@ def _pixmap(kind: str, color: str) -> QPixmap:
 
 
 def make_icon(kind: str, color: str) -> QIcon:
-    """Icono ``kind`` ("clear", "undo", "redo", "prev", "next", "up", "down", "swap", "remove", "left", "right", "stats", "compact", "expand") en ``color``; gris al deshabilitarse."""
+    """Icono ``kind`` ("clear", "undo", "redo", "prev", "next", "up", "down", "swap", "remove", "edit", "left", "right", "stats", "compact", "expand") en ``color``; gris al deshabilitarse."""
     icon = QIcon()
     icon.addPixmap(_pixmap(kind, color), QIcon.Mode.Normal)
     icon.addPixmap(_pixmap(kind, DISABLED_COLOR), QIcon.Mode.Disabled)

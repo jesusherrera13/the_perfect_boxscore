@@ -211,3 +211,10 @@ QTableWidget#pitchingTable, #pitchingTable QLineEdit, #pitchingTable QComboBox,
 QPushButton#addRelieverButton { color: #7ee2a8; border-color: #2f6b4a; font-weight: bold; padding: 4px 10px; }
 QLabel#reliefArrow { color: #9aa3ad; background: transparent; font-size: 13pt; }
 QLabel#pitchingNote { color: #9aa3ad; background: transparent; font-size: 9pt; }
+/* Roster */
+QTableWidget#rosterTable { font-size: 9pt; }
+#rosterTable QHeaderView::section { font-size: 9pt; padding: 4px; }
+#rosterTable QWidget#rosterActions { background: transparent; }
+QPushButton#rosterEditButton { padding: 4px 10px; }
+QPushButton#rosterReload { padding: 4px 10px; }
+QLabel#rosterSeason { color: #f5c46b; background: transparent; font-size: 9pt; }

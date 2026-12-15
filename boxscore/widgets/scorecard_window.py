@@ -2,9 +2,11 @@
 por entrada y estadísticas), en pestañas. Va en la columna derecha de la
 ventana principal (``embedded=True``) o en su propia ventana.
 
-Arriba, una pestaña por equipo (con su número de jugadores); debajo, dos
-subpestañas: Bateadores (el scorecard del lineup) y Lanzadores (abridor y
-relevistas, con lo que recibieron de los turnos del equipo contrario).
+Arriba, una pestaña por equipo (con su número de jugadores); debajo, tres
+subpestañas: Bateadores (el scorecard del lineup), Lanzadores (abridor y
+relevistas, con lo que recibieron de los turnos del equipo contrario) y Roster
+(los jugadores del equipo en el torneo de eljuegoperfecto.com, para editarlos o
+quitarlos).
 """
 from __future__ import annotations
 
@@ -15,8 +17,9 @@ from boxscore import i18n
 from boxscore.models import TeamGame
 from boxscore.widgets.lineup_table import LineupPanel
 from boxscore.widgets.pitching_table import PitchingPanel
+from boxscore.widgets.roster_panel import RosterPanel
 
-BATTING_VIEW, PITCHING_VIEW = 0, 1
+BATTING_VIEW, PITCHING_VIEW, ROSTER_VIEW = 0, 1, 2
 
 
 def lineup_count(team: TeamGame) -> int:
@@ -25,7 +28,7 @@ def lineup_count(team: TeamGame) -> int:
 
 
 class ScorecardWindow(QWidget):
-    view_changed = Signal(int)  # BATTING_VIEW / PITCHING_VIEW
+    view_changed = Signal(int)  # BATTING_VIEW / PITCHING_VIEW / ROSTER_VIEW
 
     def __init__(self, parent: QWidget | None = None, embedded: bool = False):
         flags = Qt.WindowType.Widget if embedded else Qt.WindowType.Window
@@ -44,21 +47,29 @@ class ScorecardWindow(QWidget):
         for i, label in enumerate(self.team_counts):
             label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             self.tabs.setTabButton(i, QTabBar.ButtonPosition.RightSide, label)
-        # Bateadores / Lanzadores del equipo de la pestaña.
+        # Bateadores / Lanzadores / Roster del equipo de la pestaña.
         self.view_tabs = QTabBar(objectName="viewTabs")
         self.view_tabs.setDrawBase(False)
         self.view_tabs.setExpanding(False)
-        self.view_tabs.addTab("")
-        self.view_tabs.addTab("")
+        for _ in range(3):
+            self.view_tabs.addTab("")
         self.pitcher_count = QLabel("1", objectName="tabCount")
         self.pitcher_count.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.view_tabs.setTabButton(PITCHING_VIEW, QTabBar.ButtonPosition.RightSide,
                                     self.pitcher_count)
+        # Jugadores del roster del equipo ("–" mientras no se consulta).
+        self.roster_count = QLabel("–", objectName="tabCount")
+        self.roster_count.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.view_tabs.setTabButton(ROSTER_VIEW, QTabBar.ButtonPosition.RightSide,
+                                    self.roster_count)
         self.stack = QStackedWidget(objectName="teamPanels")
         self.pitching_stack = QStackedWidget(objectName="teamPanels")
         self.pitching_stack.hide()
+        self.roster_stack = QStackedWidget(objectName="teamPanels")
+        self.roster_stack.hide()
         self.tabs.currentChanged.connect(self.stack.setCurrentIndex)
         self.tabs.currentChanged.connect(self.pitching_stack.setCurrentIndex)
+        self.tabs.currentChanged.connect(self.roster_stack.setCurrentIndex)
         self.tabs.currentChanged.connect(lambda *_: self.refresh_counts())
         self.view_tabs.currentChanged.connect(self._show_view)
         layout = QVBoxLayout(self)
@@ -68,6 +79,7 @@ class ScorecardWindow(QWidget):
         layout.addWidget(self.view_tabs)
         layout.addWidget(self.stack, 1)
         layout.addWidget(self.pitching_stack, 1)
+        layout.addWidget(self.roster_stack, 1)
         self.teams: tuple[TeamGame, TeamGame] | None = None
         self._names = ("", "")
         self._retranslate()
@@ -78,16 +90,18 @@ class ScorecardWindow(QWidget):
         return self.view_tabs.currentIndex()
 
     def _show_view(self, view: int) -> None:
-        pitching = view == PITCHING_VIEW
-        self.stack.setVisible(not pitching)
-        self.pitching_stack.setVisible(pitching)
+        self.stack.setVisible(view == BATTING_VIEW)
+        self.pitching_stack.setVisible(view == PITCHING_VIEW)
+        self.roster_stack.setVisible(view == ROSTER_VIEW)
         self.view_changed.emit(view)
 
     def set_panels(self, away: LineupPanel, home: LineupPanel,
                    away_pitching: PitchingPanel | None = None,
-                   home_pitching: PitchingPanel | None = None) -> None:
+                   home_pitching: PitchingPanel | None = None,
+                   away_roster: RosterPanel | None = None,
+                   home_roster: RosterPanel | None = None) -> None:
         """Pone los paneles del partido (se llama otra vez tras "Nuevo juego")."""
-        for stack in (self.stack, self.pitching_stack):
+        for stack in (self.stack, self.pitching_stack, self.roster_stack):
             while stack.count():
                 old = stack.widget(0)
                 stack.removeWidget(old)
@@ -101,6 +115,11 @@ class ScorecardWindow(QWidget):
                 self.pitching_stack.addWidget(panel)
                 panel.pitchers_changed.connect(self.refresh_counts)
         self.pitching_stack.setCurrentIndex(self.tabs.currentIndex())
+        for panel in (away_roster, home_roster):
+            if panel is not None:
+                self.roster_stack.addWidget(panel)
+                panel.roster_changed.connect(self.refresh_counts)
+        self.roster_stack.setCurrentIndex(self.tabs.currentIndex())
         for panel in (away, home):
             panel.table.data_changed.connect(self.refresh_counts)
         self.refresh_counts()
@@ -123,6 +142,10 @@ class ScorecardWindow(QWidget):
         team = self.teams[index if index in (0, 1) else 0]
         self.pitcher_count.setText(str(len(team.pitchers)))
         self.pitcher_count.adjustSize()
+        roster = self.roster_stack.widget(index) if index < self.roster_stack.count() else None
+        loaded = roster is not None and roster.roster is not None
+        self.roster_count.setText(str(len(roster.entries)) if loaded else "–")
+        self.roster_count.adjustSize()
         # Las pestañas se vuelven a medir (el número puede tener otro ancho).
         for bar in (self.tabs, self.view_tabs):
             for i in range(bar.count()):
@@ -149,7 +172,7 @@ class ScorecardWindow(QWidget):
         window.resize(window.minimumSizeHint().width(), window.height())
 
     def _retranslate(self, *_) -> None:
-        for i, text in enumerate(("Bateadores", "Lanzadores")):
+        for i, text in enumerate(("Bateadores", "Lanzadores", "Roster")):
             self.view_tabs.setTabText(i, i18n.tr(text))
         self.set_team_names(*self._names)
 

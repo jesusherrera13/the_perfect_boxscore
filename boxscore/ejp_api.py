@@ -238,6 +238,71 @@ class GameDetail:
 
 
 @dataclass
+class RosterEntry:
+    """Jugador del roster de un equipo en el torneo (pestaña Roster)."""
+
+    player_id: int
+    first_name: str
+    last_name: str = ""
+    second_last_name: str = ""
+    curp: str = ""
+    birthdate: str = ""       # AAAA-MM-DD
+    position_id: int | None = None
+    position: str = ""
+    added_at: str = ""
+    deleted: bool = False     # eliminado del catálogo (sigue en el roster)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> RosterEntry:
+        pos = d.get("position_id")
+        return cls(int(d["player_id"]), str(d.get("first_name") or ""),
+                   str(d.get("last_name") or ""), str(d.get("second_last_name") or ""),
+                   str(d.get("curp") or ""), str(d.get("birthdate") or "")[:10],
+                   None if pos is None else int(pos), str(d.get("position") or ""),
+                   str(d.get("added_at") or ""), bool(d.get("deleted")))
+
+    @property
+    def name(self) -> str:
+        return " ".join(p for p in (self.first_name, self.last_name, self.second_last_name) if p)
+
+    def to_roster_player(self) -> RosterPlayer:
+        return RosterPlayer(self.player_id, self.name, "", self.position)
+
+
+@dataclass
+class FieldingPosition:
+    id: int
+    code: str
+    name: str = ""
+
+    @classmethod
+    def from_dict(cls, d: dict) -> FieldingPosition:
+        return cls(int(d["id"]), str(d.get("code") or ""), str(d.get("name") or ""))
+
+
+@dataclass
+class TeamRoster:
+    """Roster de un equipo: ``season_started`` = el torneo ya tiene partidos
+    (quitar a un jugador es darlo de baja)."""
+
+    team: TeamInfo
+    players: list[RosterEntry]
+    season_started: bool = False
+    positions: list[FieldingPosition] = field(default_factory=list)
+    movement: str = ""   # en la respuesta de quitar: "baja"
+
+    @classmethod
+    def from_dict(cls, d: dict, positions: list[FieldingPosition] | None = None) -> TeamRoster:
+        movement = d.get("movement") or {}
+        return cls(TeamInfo.from_dict(d["team"]),
+                   [RosterEntry.from_dict(p) for p in d.get("data", [])],
+                   bool(d.get("season_started")),
+                   [FieldingPosition.from_dict(p) for p in d["positions"]]
+                   if d.get("positions") is not None else list(positions or []),
+                   str(movement.get("movement") or "") if isinstance(movement, dict) else "")
+
+
+@dataclass
 class Session:
     token: str
     user_id: int
@@ -379,6 +444,29 @@ class EjpClient:
             pid = int(row["player_id"])
             season[pid] = season[pid] + line if pid in season else line
         return season
+
+    # ---------------------------------------------------------------- roster
+    def _roster_path(self, tournament_id: int, team_id: int) -> str:
+        return f"/boxscore/tournaments/{int(tournament_id)}/teams/{int(team_id)}/roster"
+
+    def team_roster(self, tournament_id: int, team_id: int) -> TeamRoster:
+        """Roster del equipo en el torneo, con el catálogo de posiciones."""
+        return TeamRoster.from_dict(self._request("GET", self._roster_path(tournament_id, team_id)))
+
+    def update_roster_player(self, tournament_id: int, team_id: int, player_id: int,
+                             changes: dict) -> RosterEntry:
+        """Edita al jugador del roster. ``changes``: first_name, last_name,
+        second_last_name, curp, birthdate y fielding_position_id (sólo lo que cambia)."""
+        data = self._request("PUT", f"{self._roster_path(tournament_id, team_id)}/{int(player_id)}",
+                             changes)
+        return RosterEntry.from_dict(data["data"])
+
+    def remove_roster_player(self, tournament_id: int, team_id: int,
+                             player_id: int) -> TeamRoster:
+        """Quita al jugador del roster (baja si la temporada ya empezó); regresa
+        el roster que queda (sin posiciones)."""
+        return TeamRoster.from_dict(self._request(
+            "DELETE", f"{self._roster_path(tournament_id, team_id)}/{int(player_id)}"))
 
     def save_game(self, game_id: int, payload: dict) -> GameDetail:
         """Guarda el scorecard (ver ``boxscore.ejp_sync.scorecard_payload``)."""

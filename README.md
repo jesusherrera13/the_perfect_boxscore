@@ -31,6 +31,7 @@ Está hecha en Python con PySide6 (Qt 6) y corre en Windows y Linux.
 - **El Juego Perfecto.** Con sesión iniciada (*Archivo > Login…*):
   - se eligen el torneo y el partido;
   - los rosters se descargan y quedan disponibles sin internet;
+  - en la pestaña *Roster* de cada equipo se ve su roster en el torneo: con doble clic se edita al jugador (nombre, CURP, fecha de nacimiento y posición) y con la cruz se quita del roster. Si el torneo ya tiene partidos, la app avisa que el jugador será dado de baja y la baja queda registrada en el sitio;
   - cada cambio se envía al sitio, junto con las fotos de los jugadores.
 
   Abajo a la derecha se ve si el partido quedó sincronizado o qué error devolvió el sitio.
