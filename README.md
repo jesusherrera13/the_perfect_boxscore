@@ -13,6 +13,15 @@ Está hecha en Python con PySide6 (Qt 6) y corre en Windows y Linux.
   - corredor emergente;
   - vuelta al orden, que sigue en otra columna, por ejemplo «6 (2)»;
   - fin del juego sin la baja de la 9ª: si el visitante cierra la alta de la 9ª y el local ya va ganando, el partido queda en *Final*, los turnos del local en la 9ª se bloquean y en su 9ª entrada se pone una X (en el marcador para OBS, en los totales del scorecard y en el PDF). Si se corrige la alta y el local ya no va ganando, vuelve a batear. La regla no se aplica si ya hay jugadas capturadas en la baja de la 9ª.
+- **Panel de captura.** Al seleccionar una casilla se elige la jugada (hit, embasado, out u otra) y el panel muestra solo los apartados que esa jugada puede tener. Sin jugada no aparece ninguno.
+
+  | Apartado | Aparece en |
+  |---|---|
+  | Anotación | hits, RO, F, L, DP, BO, E, FS y TS |
+  | Corrido | hits menos el HR, BB, BBI, GP, K+, ꓘ+, BO y E |
+  | Impulsadas | hits, BB, BBI, GP, RO, BO, E, FS y TS |
+
+  Al cambiar a una jugada que no admite anotación o carreras producidas, esos datos se borran para que no sigan contando sin verse. Las abreviaturas de la tabla son las de español.
 - **Estadísticas al momento.** Por bateador: AB, R, H, RBI, SB… y AVG, con totales del equipo. Por lanzador: abridor y relevistas, cada uno con lo que recibió.
 - **Marcador para transmisión.** Ventana compacta para capturar en OBS, en tres modos: *Linescore*, *Score* y *Slim*. Muestra la entrada, las bases ocupadas y el conteo de bolas, strikes y outs. Al abrir la app aparece el marcador *Default*, siempre encima.
 - **Game Stats.** Ventana que sigue al bateador en turno. Tiene dos vistas: *Juego*, con foto de perfil y números del partido, y *Temporada*, con una tarjeta de estadísticas del torneo.
