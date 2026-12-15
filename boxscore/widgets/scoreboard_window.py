@@ -220,8 +220,8 @@ class ScoreboardWindow(QWidget):
             row["name"].setText(team.name or i18n.tr("VISITANTE" if key == "away" else "LOCAL"))
             self.slim_names[key].setText(row["name"].text())
             self.slim_runs[key].setText(str(line.runs))
-            for lbl, runs in zip(row["innings"], line.runs_by_inning):
-                lbl.setText("" if runs is None else str(runs))
+            for lbl, text in zip(row["innings"], line.innings_text):  # "X": el local no bateó la 9ª
+                lbl.setText(text)
             for lbl, value in zip(row["totals"], (line.runs, line.hits, team.errors)):
                 lbl.setText(str(value))
             row["marker"].setText("▶" if sit and sit.batting == key else "")

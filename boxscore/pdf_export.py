@@ -38,6 +38,7 @@ from boxscore.models import HITS, INNINGS, ON_BASE, OTHER, OUTS, TeamGame, team_
 from boxscore.scorecard import (
     CELL_INACTIVE,
     CELL_NEXT_INNING,
+    CELL_NOT_NEEDED,
     CELL_PINCH_RUN,
     CELL_PLAYED,
     CELL_SKIPPED,
@@ -45,8 +46,9 @@ from boxscore.scorecard import (
     batter_line,
     cell_state,
     compute_innings,
+    inning_texts,
+    mark_game_over,
     pinch_run_play,
-    runs_by_inning,
 )
 from boxscore.widgets.diamond import PRINT_COLORS, DiamondInfo, paint_diamond
 from boxscore.widgets.play_editor import FIELDERS
@@ -103,6 +105,7 @@ def export_pdf(path: str | Path, away: TeamGame, home: TeamGame, innings: bool =
         _Team("away", away, compute_innings(away), i18n.tr("Visitante")),
         _Team("home", home, compute_innings(home), i18n.tr("Local")),
     ]
+    mark_game_over(teams[0].states, teams[1].states)  # "X": el local no bateó la 9ª
     writer = QPdfWriter(str(path))
     writer.setResolution(RESOLUTION)
     kind = "Scorecard" if innings else "Scoreboard"
@@ -230,8 +233,9 @@ def _draw_line_score(painter: QPainter, origin: QPointF, teams: list[_Team]) -> 
         r = QRectF(x0, y, name_w, row_h)
         _cell_rect(painter, r)
         _text(painter, r.adjusted(5, 0, 0, 0), _name(t), 9, True, align=Qt.AlignmentFlag.AlignLeft)
-        runs = runs_by_inning(t.states)  # vuelta al orden: suma sus columnas
-        values = ["-" if v is None else str(v) for v in runs] + [  # "-": entrada sin jugar
+        # Vuelta al orden: suma sus columnas. "-": entrada sin jugar; "X": el
+        # local ganó sin batear la baja de la 9ª.
+        values = inning_texts(t.states, "-") + [
             str(sum(s.runs for s in t.states)), str(sum(s.hits for s in t.states)), str(t.team.errors),
         ]
         for i, v in enumerate(values):
@@ -320,7 +324,7 @@ def _draw_scorecard(painter: QPainter, area: QRectF, t: _Team, innings: bool = T
             cell = col_rect(first_inning + i, y, summary_h)
             _cell_rect(painter, cell, TOTALS_BG)
             if caption == "Totales":
-                value = str(state.runs) if state.started else ""
+                value = "X" if state.not_needed else str(state.runs) if state.started else ""
             else:
                 value = str(state.lob) if state.closes else ""
             _text(painter, cell, value, FONT_CELL, True)
@@ -341,7 +345,7 @@ def _draw_play_cell(painter: QPainter, rect: QRectF, t: _Team, batter, slot: int
                     inning: int) -> None:
     state = cell_state(t.team, t.states, batter, slot, inning)
     _cell_rect(painter, rect)
-    if state in (CELL_SKIPPED, CELL_INACTIVE):
+    if state in (CELL_SKIPPED, CELL_INACTIVE, CELL_NOT_NEEDED):
         painter.fillRect(rect.adjusted(0.5, 0.5, -0.5, -0.5),
                          QBrush(SKIPPED, Qt.BrushStyle.BDiagPattern))
         return

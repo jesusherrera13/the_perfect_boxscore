@@ -283,6 +283,12 @@ class MainWindow(QMainWindow):
         # Solo se captura en el scorecard del equipo al bat: al cerrar una media
         # entrada se desbloquea el otro equipo.
         self.away_table.game_outs = self.home_table.game_outs = self._game_outs
+        # Si el local ya va ganando al cerrar el visitante la 9ª, el juego
+        # termina: la baja de la 9ª se bloquea (y en el marcador va una X).
+        away_table = self.away_table
+        self.home_table.rival_states = lambda: away_table.states
+        self.home_table.refresh()
+        self.away_table.stats_changed.connect(self.home_table.refresh)
         self.away_table.stats_changed.connect(self.home_panel._refresh_editor)
         self.home_table.stats_changed.connect(self.away_panel._refresh_editor)
         self.away_panel._refresh_editor()

@@ -61,6 +61,9 @@ class InningState:
     # Corredores puestos out en un doble play: turno -> número de out (1-3).
     dp_outs: dict[int, int] = field(default_factory=dict)
     column: int = 0                  # columna del scorecard (0 = la misma que la entrada)
+    # El juego terminó sin esta media entrada: baja de la 9ª cuando el local ya
+    # va ganando al cerrar el visitante la alta (la marca ``mark_game_over``).
+    not_needed: bool = False
 
     def __post_init__(self) -> None:
         if not self.column:
@@ -193,6 +196,39 @@ def runs_by_inning(states: list[InningState]) -> list[int | None]:
     return runs
 
 
+def home_wins_without_batting(away_states: list[InningState],
+                              home_states: list[InningState]) -> bool:
+    """El visitante ya cerró la alta de la 9ª, el local va ganando con sus
+    carreras de las 8 primeras y aún no captura nada en la baja de la 9ª: el
+    juego terminó y el local no necesita batear."""
+    if _open_inning(away_states) <= INNINGS:
+        return False
+    if any(st.started for st in home_states if st.inning == INNINGS):
+        return False
+    away = sum(st.runs for st in away_states)
+    home = sum(st.runs for st in home_states if st.inning < INNINGS)
+    return home > away
+
+
+def mark_game_over(away_states: list[InningState], home_states: list[InningState]) -> bool:
+    """Marca la baja de la 9ª como no necesaria (``not_needed``) si el local
+    ganó sin batearla. Regresa True si la marcó."""
+    skip = home_wins_without_batting(away_states, home_states)
+    for st in home_states:
+        st.not_needed = skip and st.inning == INNINGS
+    return skip
+
+
+def inning_texts(states: list[InningState], blank: str = "") -> list[str]:
+    """Texto de cada entrada en el marcador: carreras, ``blank`` si no
+    empezó o "X" si el local ganó sin batear la baja de la 9ª."""
+    texts = [blank if r is None else str(r) for r in runs_by_inning(states)]
+    for st in states:
+        if st.not_needed and 1 <= st.inning <= INNINGS:
+            texts[st.inning - 1] = "X"
+    return texts
+
+
 def missing_continuation(states: list[InningState]) -> int | None:
     """Columna en la que batearon los 9 sin 3 outs y que no tiene después
     otra columna de la misma entrada (hay que agregarla)."""
@@ -222,6 +258,7 @@ CELL_INACTIVE = "inactive"    # el jugador no estaba en el juego esa entrada
 CELL_SKIPPED = "skipped"      # la entrada se cerró antes de su turno
 CELL_NEXT_INNING = "next"     # se cerró la entrada: él abre la siguiente (→ Nª)
 CELL_PINCH_RUN = "pinch_run"  # entró de corredor emergente (sin turno al bat)
+CELL_NOT_NEEDED = "not_needed"  # el local ganó sin batear la baja de la 9ª
 
 
 def pinch_run_play(team: TeamGame, batter: Batter, slot: int,
@@ -243,8 +280,12 @@ def cell_state(team: TeamGame, states: list[InningState], batter: Batter, slot: 
     if play is not None and play.is_set:
         return CELL_PLAYED
     state = states[inning - 1]
+    if state.not_needed:
+        return CELL_NOT_NEEDED
     if state.complete and slot not in state.batted:
-        if slot == state.next_leadoff and state.inning < INNINGS:
+        following = states[inning] if inning < len(states) else None
+        if slot == state.next_leadoff and state.inning < INNINGS \
+                and not (following is not None and following.not_needed):
             return CELL_NEXT_INNING
         return CELL_SKIPPED
     return CELL_EMPTY
@@ -268,6 +309,8 @@ def next_cell(states: list[InningState], slot: int, inning: int) -> tuple[int, i
         return None
     if state.complete and (slot == state.third_out_slot or slot not in state.batted):
         column = _next_inning_column(states, inning)
+        if column is not None and states[column - 1].not_needed:
+            return None  # el juego terminó: el local no batea la 9ª
         if column is not None and state.next_leadoff is not None:
             return state.next_leadoff, column
         return None
@@ -282,6 +325,8 @@ def pending_cell(states: list[InningState]) -> tuple[int, int] | None:
     for state in states:
         if state.complete or state.full:  # full: sigue en la columna siguiente
             continue
+        if state.not_needed:  # el local ganó sin batear la 9ª
+            return None
         if state.leadoff is None or state.next_to_bat is None:
             return None
         return state.next_to_bat, state.column
@@ -319,6 +364,8 @@ def _open_state(states: list[InningState]) -> InningState | None:
     for i, state in enumerate(states):
         if state.complete:
             continue
+        if state.not_needed:  # el local ganó sin batear la 9ª: juego terminado
+            return None
         if state.full and i + 1 < len(states) and states[i + 1].inning == state.inning:
             continue
         return state

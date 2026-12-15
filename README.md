@@ -16,6 +16,8 @@ Está hecha en Python con PySide6 (Qt 6) y corre en Windows y Linux.
 - **Marcador para transmisión.** Ventana compacta para capturar en OBS, en tres modos: *Linescore*, *Score* y *Slim*. Muestra la entrada, las bases ocupadas y el conteo de bolas, strikes y outs. Al abrir la app aparece el marcador *Default*, siempre encima.
 - **Game Stats.** Ventana que sigue al bateador en turno. Tiene dos vistas: *Juego*, con foto de perfil y números del partido, y *Temporada*, con una tarjeta de estadísticas del torneo.
 - **PDF.** Una página por equipo en tamaño carta horizontal. *PDF Scorecard* lleva las casillas por entrada; *PDF Scoreboard* sólo lleva jugadores y estadísticas. Incluye vista previa.
+- **Idiomas.** La interfaz está en español o en inglés. El idioma se elige en el selector de la barra superior, se aplica al momento y se guarda con el partido. Las abreviaturas siguen la nomenclatura de cada idioma: en español se usan las de los box scores de las ligas mexicanas (RO, BR, CP, QB, BO, GP, FS, TS…) y en inglés las de MLB (GO, SB, RBI, LOB, FC, HBP, SF, SH…). En el partido guardado y en lo que se envía a eljuegoperfecto.com siempre van los códigos en inglés, así que cambiar de idioma no altera los datos.
+- **Glosario de jugadas.** El botón de glosario, junto a los de PDF, abre la vista previa de un PDF tamaño carta con todas las abreviaturas, desde la que se puede guardar. Viene agrupado en hits, embasado, outs, otras jugadas, notación de la casilla (6-3, F8, DP, PK…) y posiciones. Las abreviaturas salen en el idioma elegido y las descripciones siempre en español. El archivo se llama `glosario_jugadas_es.pdf` o `glosario_jugadas_en.pdf`.
 - **El Juego Perfecto.** Con sesión iniciada (*Archivo > Login…*):
   - se eligen el torneo y el partido;
   - los rosters se descargan y quedan disponibles sin internet;
@@ -90,7 +92,8 @@ boxscore/
   rosters.py            rosters descargados
   ejp_api.py            cliente de la API de eljuegoperfecto.com
   ejp_sync.py           sincronización de jugadas y fotos
-  pdf_export.py         exportación a PDF
+  i18n.py               idiomas (español / inglés) y abreviaturas de cada uno
+  pdf_export.py         exportación a PDF (scorecard, scoreboard y glosario)
   main_window.py        ventana principal
   widgets/              scorecard, editor de jugada, marcador, Game Stats, login…
   style.qss, fonts/, icons/

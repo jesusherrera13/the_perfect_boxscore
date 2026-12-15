@@ -51,6 +51,7 @@ from boxscore.scorecard import (
     CELL_EMPTY,
     CELL_INACTIVE,
     CELL_NEXT_INNING,
+    CELL_NOT_NEEDED,
     CELL_PINCH_RUN,
     CELL_PLAYED,
     CELL_SKIPPED,
@@ -61,6 +62,8 @@ from boxscore.scorecard import (
     compute_innings,
     dp_batter_for,
     dp_candidates,
+    inning_texts,
+    mark_game_over,
     next_cell,
     pinch_run_play,
     missing_continuation,
@@ -119,7 +122,11 @@ COLORS = {
     CELL_NEXT_INNING: ("#4a3b14", "#f5c46b"),
     CELL_SKIPPED: ("#14191e", "#4a5563"),
     CELL_INACTIVE: ("#101418", "#4a5563"),
+    CELL_NOT_NEEDED: ("#14191e", "#4a5563"),
 }
+# Casillas rayadas (no se usan).
+HATCHED = (CELL_SKIPPED, CELL_INACTIVE, CELL_NOT_NEEDED)
+GAME_OVER_TIP = "El juego terminó: el local ya va ganando y no batea la baja de la 9ª"
 
 
 def stat_text(line: BatterLine, attr: str) -> str:
@@ -133,6 +140,7 @@ class TeamLine:
     """Lo que el marcador necesita de un equipo."""
 
     runs_by_inning: list[int | None]
+    innings_text: list[str]  # carreras por entrada; "X" = el local no bateó la 9ª
     runs: int
     hits: int
     lob: int
@@ -182,6 +190,9 @@ class LineupTable(QTableWidget):
         # capturar jugadas nuevas en ella ("" = sí puede). None = sin restricción.
         # Outs de la media entrada en juego (los del marcador). None = sin partido.
         self.game_outs: Callable[[], int] | None = None
+        # Solo en la tabla del local: entradas del visitante, para saber si el
+        # juego terminó sin la baja de la 9ª (el local ya va ganando).
+        self.rival_states: Callable[[], list[InningState]] | None = None
         # Roster del equipo (eljuegoperfecto.com): se ofrece al escribir el nombre.
         self.roster: list[RosterPlayer] = []
 
@@ -499,7 +510,7 @@ class LineupTable(QTableWidget):
     # -------------------------------------------------------------- refresco
     def refresh(self) -> None:
         """Recalcula entradas, casillas y estadísticas a partir de las jugadas."""
-        self.states = compute_innings(self.team)
+        self.states = self._compute_states()
         if self._fix_continuations():
             self.rebuild()  # cambió el número de columnas (vuelve a llamar a refresh)
             if self.slim:
@@ -518,7 +529,8 @@ class LineupTable(QTableWidget):
         totals_row, lob_row = len(rows), len(rows) + 1
         totals = team_totals(lines)
         for i, state in enumerate(self.states):
-            self.item(totals_row, FIRST_INNING_COL + i).setText(str(state.runs) if state.started else "")
+            text = "X" if state.not_needed else str(state.runs) if state.started else ""
+            self.item(totals_row, FIRST_INNING_COL + i).setText(text)
             self.item(lob_row, FIRST_INNING_COL + i).setText(str(state.lob) if state.closes else "")
         for i, (_, attr) in enumerate(STATS):
             self.item(totals_row, FIRST_STAT_COL + i).setText(stat_text(totals, attr))
@@ -534,6 +546,12 @@ class LineupTable(QTableWidget):
                 self.view_inning = inning
                 self._apply_slim()
 
+    def _compute_states(self) -> list[InningState]:
+        states = compute_innings(self.team)
+        if self.rival_states is not None:
+            mark_game_over(self.rival_states(), states)
+        return states
+
     def _fix_continuations(self) -> bool:
         """Vuelta al orden: si en una entrada batearon los 9 sin 3 outs, agrega
         la columna donde sigue la entrada; quita las que quedaron vacías y ya
@@ -544,12 +562,12 @@ class LineupTable(QTableWidget):
             self.team.remove_column(column)
             changed = True
         if changed:
-            self.states = compute_innings(self.team)
+            self.states = self._compute_states()
         column = missing_continuation(self.states)
         while column is not None:
             self._move_current(column + 1, +1)
             self.team.insert_column(column)
-            self.states = compute_innings(self.team)
+            self.states = self._compute_states()
             changed = True
             column = missing_continuation(self.states)
         if changed:
@@ -660,19 +678,21 @@ class LineupTable(QTableWidget):
             style = "current"
         bg, fg = COLORS[style]
         item.setText(i18n.play_text(text))
-        if style in (CELL_SKIPPED, CELL_INACTIVE):
+        if style in HATCHED:
             # Rayado diagonal: casilla que no se usa.
             item.setBackground(QBrush(QColor("#2f3843"), Qt.BrushStyle.BDiagPattern))
         else:
             item.setBackground(QBrush(QColor(bg)))
         item.setForeground(QBrush(QColor(fg)))
         # Captura libre: solo se bloquea si el jugador no estaba en el juego.
-        enabled = state != CELL_INACTIVE
+        # Tampoco las de la baja de la 9ª si el local ganó sin batearla.
+        enabled = state not in (CELL_INACTIVE, CELL_NOT_NEEDED)
         item.setFlags(Qt.ItemFlag.ItemIsEnabled if enabled else Qt.ItemFlag.NoItemFlags)
         tips = {
             CELL_NEXT_INNING: f"Se terminó la entrada; abre la entrada {self.states[inning - 1].inning + 1}",
             CELL_SKIPPED: "Se terminó la entrada antes de su turno",
             CELL_INACTIVE: "No estaba en el juego en esta entrada",
+            CELL_NOT_NEEDED: GAME_OVER_TIP,
         }
         item.setToolTip(tips.get(state, detail))
         item.setData(DIAMOND_ROLE, diamond)
@@ -684,6 +704,7 @@ class LineupTable(QTableWidget):
     def line(self) -> TeamLine:
         return TeamLine(
             runs_by_inning=runs_by_inning(self.states),
+            innings_text=inning_texts(self.states),
             runs=sum(s.runs for s in self.states),
             hits=sum(s.hits for s in self.states),
             lob=sum(s.lob for s in self.states),
@@ -717,8 +738,12 @@ class LineupTable(QTableWidget):
         self.scrollToItem(self.item(row, FIRST_INNING_COL + inning - 1))
 
     def capture_lock(self) -> str:
-        """Captura libre: ninguna casilla se bloquea (antes se esperaba a que
-        terminara la media entrada del otro equipo). Siempre ""."""
+        """Captura libre: solo se bloquea la baja de la 9ª cuando el local ganó
+        sin batearla (antes se esperaba a que terminara la media entrada del
+        otro equipo). "" = se puede capturar."""
+        cur = self.current()
+        if cur is not None and self.states[cur[2] - 1].not_needed:
+            return GAME_OVER_TIP
         return ""
 
     def current_pending(self) -> bool:
