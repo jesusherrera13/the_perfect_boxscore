@@ -34,15 +34,22 @@ from PySide6.QtWidgets import (
 from boxscore import i18n
 from boxscore.app_info import APP_NAME, APP_VERSION, DEFAULT_LOGIN_USER, SITE_URL, build_text
 from boxscore.ejp_api import ApiError, EjpClient, GameDetail, Tournament
-from boxscore.ejp_sync import game_team, lineup_problems, scorecard_payload
-from boxscore.models import TeamGame
+from boxscore.ejp_sync import game_innings, game_team, lineup_problems, scorecard_payload
+from boxscore.models import INNINGS, TeamGame
 from boxscore.pdf_export import default_file_name, export_glossary, export_pdf, glossary_file_name
 from boxscore.photos import PHOTO_UPLOAD_SIZE, photo_bytes
-from boxscore.scorecard import game_situation, pending_cell
+from boxscore.scorecard import (
+    current_matchup,
+    extra_inning_problem,
+    game_situation,
+    last_played_cell,
+    last_played_inning,
+    pending_cell,
+)
 from boxscore.rosters import FILE_NAME as ROSTERS_FILE, RosterStore
 from boxscore.storage import GameStorage, SavedGame, current_cell
 from boxscore.widgets.crud_window import CrudWindow
-from boxscore.widgets.game_selector import GameSelector, GameStatsDialog
+from boxscore.widgets.game_selector import GameSelector
 from boxscore.widgets.line_score import DEFAULT_SCOREBOARD_MODE, LineScoreHeader
 from boxscore.widgets.lineup_table import LineupPanel
 from boxscore.widgets.login_dialog import LoginDialog
@@ -82,7 +89,7 @@ class MainWindow(QMainWindow):
                        else RosterStore(persist=False))
         self.rosters = rosters
         self._game_ref: tuple[int | None, int | None] = (None, None)  # (torneo, partido)
-        self._game_detail: GameDetail | None = None  # último partido consultado
+        self._finished: bool | None = None  # botón Terminar (ver SavedGame.finished)
         self._last_user = DEFAULT_LOGIN_USER
         self.setWindowTitle(APP_NAME)
         # Archivo va primero en la barra de menús.
@@ -163,7 +170,7 @@ class MainWindow(QMainWindow):
         self.selector = GameSelector()
         self.selector.tournament_selected.connect(self.select_tournament)
         self.selector.game_selected.connect(self.select_game)
-        self.selector.stats_requested.connect(self.show_game_stats)
+        self.selector.finish_requested.connect(self.toggle_finished)
         self.selector.hide()
         self.rows_layout.addWidget(self.selector)
         columns = QHBoxLayout()
@@ -239,6 +246,7 @@ class MainWindow(QMainWindow):
         self.away = saved.away
         self.home = saved.home
         self._game_ref = (saved.tournament_id, saved.game_id)
+        self._finished = saved.finished
         i18n.set_language(saved.language)  # antes de armar los widgets
 
         if self.header is not None:  # "Nuevo juego": se reemplaza el de antes
@@ -296,7 +304,10 @@ class MainWindow(QMainWindow):
         # termina: la baja de la 9ª se bloquea (y en el marcador va una X).
         away_table = self.away_table
         self.home_table.rival_states = lambda: away_table.states
+        self.away_table.final_inning = self.home_table.final_inning = self._final_inning
+        self.away_table.refresh()
         self.home_table.refresh()
+        self.home_table.stats_changed.connect(self._on_home_stats_changed)
         self.away_table.stats_changed.connect(self.home_table.refresh)
         self.away_table.stats_changed.connect(self.home_panel._refresh_editor)
         self.home_table.stats_changed.connect(self.away_panel._refresh_editor)
@@ -309,6 +320,10 @@ class MainWindow(QMainWindow):
         for panel in (self.away_panel, self.home_panel):
             panel.editor.balls_count.valueChanged.connect(self._refresh_header)
             panel.editor.strikes_count.valueChanged.connect(self._refresh_header)
+            panel.add_inning_requested.connect(self.add_extra_inning)
+            panel.remove_inning_requested.connect(self.remove_extra_inning)
+        for source in (self.away_table, self.home_table, self.away_pitching, self.home_pitching):
+            source.data_changed.connect(self._refresh_header)  # nombres del pitcher y bateadores
         self.header.errors_changed.connect(self._refresh_header)
         # Vista compacta / completa (los dos equipos van sincronizados).
         self.away_panel.slim_button.toggled.connect(self._set_compact)
@@ -395,7 +410,6 @@ class MainWindow(QMainWindow):
         if not logged:
             self._tournaments = []
             self.selector.set_tournaments([])
-            self._game_detail = None
             self._sync_timer.stop()
             self._set_sync_status("")
         else:
@@ -446,10 +460,7 @@ class MainWindow(QMainWindow):
             self._sync_timer.stop()
             detail = self._api(self.client.game, game_id)
             if detail is not None:
-                self._game_detail = detail
                 self.load_game(detail)
-        else:
-            self._game_detail = None
         tournament_id = self.selector.tournament_id()
         if tournament_id is not None:
             self.select_tournament(tournament_id, keep_game=self.selector.game_id())
@@ -517,7 +528,7 @@ class MainWindow(QMainWindow):
             self._apply_rosters()
 
     def select_game(self, game_id: int | None) -> None:
-        """Trae el partido: equipos, rosters, lineup y estadísticas."""
+        """Trae el partido: equipos, rosters, lineup y jugadas."""
         if game_id is None:
             return
         detail = self._api(self.client.game, game_id)
@@ -528,11 +539,10 @@ class MainWindow(QMainWindow):
             if side.roster:
                 self.rosters.update(side.team.id, side.team.name, side.roster)
         self._save_rosters()
-        self._game_detail = detail
         if self._game_ref[1] == detail.info.id:  # ya es el partido abierto
             self._apply_rosters()
             self._refresh_roster_view()
-            self.statusBar().showMessage("Rosters y estadísticas actualizados.", 6000)
+            self.statusBar().showMessage("Rosters actualizados.", 6000)
             return
         if self._has_captured_data() and QMessageBox.question(
                 self, "Cargar partido",
@@ -547,8 +557,10 @@ class MainWindow(QMainWindow):
     def load_game(self, detail: GameDetail) -> None:
         """Arma el partido con los equipos y el lineup que trae el servidor."""
         self._save_timer.stop()
-        saved = SavedGame(away=game_team(detail.away, detail.info.away_errors),
-                          home=game_team(detail.home, detail.info.home_errors),
+        innings = game_innings(detail)
+        saved = SavedGame(away=game_team(detail.away, detail.info.away_errors, innings),
+                          home=game_team(detail.home, detail.info.home_errors, innings),
+                          finished=detail.info.finished or None,
                           tournament_id=detail.info.tournament_id or self.selector.tournament_id(),
                           game_id=detail.info.id)
         self._build(saved)
@@ -563,17 +575,102 @@ class MainWindow(QMainWindow):
             f"Partido cargado: {detail.info.label()}"
             + (f" · {loaded} jugadores con estadísticas" if loaded else ""), 8000)
 
-    def show_game_stats(self) -> None:
-        game_id = self.selector.game_id()
-        if game_id is None:
-            return
-        detail = self._game_detail
-        if detail is None or detail.info.id != game_id:
-            detail = self._api(self.client.game, game_id)
-            if detail is None:
+    # ------------------------------------------- terminar y extra innings
+    def _final_inning(self) -> int | None:
+        """Última entrada jugada si el partido se dio por terminado; None = sigue."""
+        return (last_played_inning(self.away, self.home) or None) if self._finished else None
+
+    def toggle_finished(self) -> None:
+        """Botón Terminar: el partido queda como Final con las entradas jugadas
+        (pactado a menos entradas, por tiempo…). Si ya lo estaba, lo reanuda."""
+        if not self._finished:
+            away, home = self.away_table.line().runs, self.home_table.line().runs
+            if QMessageBox.question(
+                    self, i18n.tr("Terminar partido"),
+                    i18n.tr("El partido quedará como Final con {n} entradas:\n"
+                            "{away} {away_runs} - {home_runs} {home}\n\n"
+                            "Ya no se podrá capturar en las entradas que faltan. "
+                            "Con «Reanudar» se vuelve a abrir.\n\n¿Terminar?").format(
+                        n=last_played_inning(self.away, self.home), away=self.away.name,
+                        away_runs=away, home_runs=home, home=self.home.name),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
-            self._game_detail = detail
-        GameStatsDialog(detail, self).exec()
+        self._finished = not self._finished
+        self.away_table.refresh()
+        self.home_table.refresh()
+        self._game_changed()
+
+    def add_extra_inning(self) -> None:
+        """Agrega un extra inning a los dos equipos y pasa a su primer bateador."""
+        if self._finished or extra_inning_problem(self.away_table.states,
+                                                  self.home_table.states)[0]:
+            return
+        for team in (self.away, self.home):
+            team.add_inning()
+        self._innings_changed()
+        self.tabs.setCurrentIndex(AWAY_TAB)
+
+    def remove_extra_inning(self) -> None:
+        """Quita el último extra inning de los dos equipos, con aviso."""
+        last = self.away.innings
+        if self._finished or last <= INNINGS:
+            return
+        if QMessageBox.warning(
+                self, i18n.tr("Quitar extra inning"),
+                i18n.tr("Se quitará la {inning} entrada y se borrarán las estadísticas capturadas "
+                        "en ella de los dos equipos: jugadas, carreras y relevistas que entraron "
+                        "en esa entrada.\n\nNo se puede deshacer. ¿Quitarla?").format(
+                    inning=i18n.inning(last)),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        for team in (self.away, self.home):
+            team.remove_extra_inning()
+        self._innings_changed()
+
+    def _innings_changed(self) -> None:
+        for table in (self.away_table, self.home_table):
+            table.innings_changed()
+        for pitching in (self.away_pitching, self.home_pitching):
+            pitching.rebuild()  # entradas que se pueden elegir para el relevista
+            pitching.pitchers_changed.emit()
+        for table in (self.away_table, self.home_table):
+            # Al turno que sigue o, si ya no hay (se quitó la entrada), a la última jugada.
+            cell = pending_cell(table.states) or last_played_cell(table.states)
+            if cell is not None:
+                table.set_current(table.team.active_batter(*cell), cell[1])
+        self._game_changed()
+
+    def _game_changed(self) -> None:
+        """Refresca marcador y capturas, y guarda y sincroniza el partido."""
+        for table in (self.away_table, self.home_table):
+            table.stats_changed.emit()
+
+    def _on_home_stats_changed(self) -> None:
+        if self._finished:  # la última entrada jugada pudo cambiar
+            self.away_table.refresh()
+
+    def _refresh_game_buttons(self) -> None:
+        """Terminar y ± Extra, según cómo va el partido."""
+        finished = bool(self._finished)
+        self.selector.set_finished(finished, last_played_inning(self.away, self.home) > 0)
+        last = self.away.innings
+        problem, n = extra_inning_problem(self.away_table.states, self.home_table.states)
+        if finished:
+            problem = "El partido ya terminó: presiona «Reanudar» para agregar o quitar entradas."
+        add_tip = i18n.tr("Agrega la {inning} entrada a los dos equipos").format(
+            inning=i18n.inning(last + 1))
+        if finished:
+            remove_tip = i18n.tr(problem)
+        elif last > INNINGS:
+            remove_tip = i18n.tr("Quita la {inning} entrada de los dos equipos").format(
+                inning=i18n.inning(last))
+        else:
+            remove_tip = i18n.tr("El partido no tiene extra innings")
+        for panel in (self.away_panel, self.home_panel):
+            panel.set_extra_innings(i18n.tr(problem).format(n=n), add_tip, remove_tip,
+                                    last > INNINGS and not finished)
 
     def _has_captured_data(self) -> bool:
         for team in (self.away, self.home):
@@ -676,7 +773,8 @@ class MainWindow(QMainWindow):
             current[key] = current_cell(table.team, cur[0], cur[2]) if cur else None
         return SavedGame(away=self.away, home=self.home, current=current,
                          tab=self.tabs.currentIndex(), tournament_id=self._game_ref[0],
-                         game_id=self._game_ref[1], language=i18n.language())
+                         game_id=self._game_ref[1], language=i18n.language(),
+                         finished=self._finished)
 
     def _schedule_save(self, *_) -> None:
         self._save_timer.start()
@@ -697,7 +795,7 @@ class MainWindow(QMainWindow):
         if self._game_ref[1] is None:
             return None
         try:
-            payload = scorecard_payload(self.away, self.home)
+            payload = scorecard_payload(self.away, self.home, self._finished)
         except ValueError:
             return None
         return json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -767,7 +865,14 @@ class MainWindow(QMainWindow):
                 return
         elif game_id == self._game_ref[1]:
             self._last_pushed = body
-            self._game_detail = detail
+            if self._finished is False and json.loads(body).get("finished") is False:
+                # El sitio ya sabe que se reanudó: no se le repite en cada envío (si
+                # después lo marcan Final en la web, la app no lo cambia).
+                unchanged = self._sync_body() == body
+                self._finished = None
+                if unchanged:
+                    self._last_pushed = self._sync_body()
+                self._schedule_save()
             self._set_sync_status(self._synced_text())
             if self._season_wanted:  # la temporada incluye lo que se acaba de guardar
                 self.refresh_season()
@@ -924,7 +1029,7 @@ class MainWindow(QMainWindow):
         if self.pdf_preview is not None:
             self.pdf_preview.close()
         try:
-            export_pdf(path, self.away, self.home, innings)
+            export_pdf(path, self.away, self.home, innings, bool(self._finished))
         except OSError as exc:
             QMessageBox.warning(self, "Vista previa", f"No se pudo generar el PDF:\n{exc}")
             return
@@ -1003,7 +1108,7 @@ class MainWindow(QMainWindow):
             if source is not None:
                 shutil.copyfile(source, path)
             else:
-                export_pdf(path, self.away, self.home, innings)
+                export_pdf(path, self.away, self.home, innings, bool(self._finished))
         except OSError as exc:
             QMessageBox.warning(self, "Exportar PDF", f"No se pudo guardar el PDF:\n{exc}")
             return
@@ -1112,7 +1217,10 @@ class MainWindow(QMainWindow):
                                  ("home", self.home, self.home_table)):
             line = table.line()
             totals[key] = (line.runs, line.hits, team.errors)
-        sit = game_situation(self.away, self.away_table.states, self.home, self.home_table.states)
+        game = (self.away, self.away_table.states, self.home, self.home_table.states)
+        self.header.turn_bar.show_matchup(current_matchup(*game))
+        self._refresh_game_buttons()
+        sit = game_situation(*game)
         if sit is None:
             self.header.show_game(totals, i18n.tr("Final"), frozenset(), 0, 0, 0)
             return

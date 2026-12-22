@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 
 from boxscore.main_window import HOME_TAB, MainWindow
 from boxscore.storage import GameStorage
+from boxscore.style import load_fonts, load_stylesheet
 
 
 @pytest.fixture(scope="module")
@@ -347,8 +348,10 @@ def test_compact_view_button_text_sync_and_fit(app, tmp_path):
 
 def test_play_buttons_over_the_editor_in_the_move_buttons_row(app, tmp_path):
     """Anterior · Siguiente · Limpiar · Deshacer · Rehacer van en la fila de
-    Subir · Bajar · Sustituto · Quitar, encima de la captura (en las dos vistas)."""
+    Subir · Bajar · Sustituto · Quitar · ± Extra, encima de la captura (en las dos vistas)."""
     w = MainWindow(GameStorage(tmp_path / "partido.json"))
+    load_fonts()  # con la letra y el estilo reales: el ancho de ± Extra depende de ellos
+    w.setStyleSheet(load_stylesheet())
     w.resize(1700, 900)
     w.show()
     panel, ed = w.away_panel, w.away_panel.editor
@@ -368,7 +371,8 @@ def test_play_buttons_over_the_editor_in_the_move_buttons_row(app, tmp_path):
         if compact:
             panel.slim_button.click()
         settle()
-        assert pos(ed.prev_button).y() == pos(panel.up_button).y()      # misma fila
+        # Misma fila (con el estilo real, Subir queda 1 px abajo de Quitar).
+        assert abs(pos(ed.prev_button).y() - pos(panel.up_button).y()) <= 1
         assert pos(ed.prev_button).x() == pos(ed).x()                   # encima de la captura
         assert pos(panel.remove_button).x() < pos(ed.prev_button).x()
     w.close()

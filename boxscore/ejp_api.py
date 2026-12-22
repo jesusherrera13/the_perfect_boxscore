@@ -104,6 +104,8 @@ class GameInfo:
     game_number: int = 0
     away_errors: int | None = None
     home_errors: int | None = None
+    innings: int | None = None   # entradas del scorecard guardado (None = sin scorecard)
+    finished: bool = False       # marcado como Final en el sitio
 
     @classmethod
     def from_dict(cls, d: dict) -> GameInfo:
@@ -112,7 +114,8 @@ class GameInfo:
         return cls(int(d["id"]), int(d.get("tournament_id") or 0),
                    TeamInfo.from_dict(d["away_team"]), TeamInfo.from_dict(d["home_team"]),
                    str(d.get("game_date") or ""), str(d.get("status_name") or ""),
-                   int(d.get("game_number") or 0), opt("away_errors"), opt("home_errors"))
+                   int(d.get("game_number") or 0), opt("away_errors"), opt("home_errors"),
+                   opt("innings"), bool(d.get("finished")))
 
     def label(self) -> str:
         """'J1 · 2026-12-05 19:00 · Venados @ Tomateros (Final)'."""
@@ -121,9 +124,6 @@ class GameInfo:
         status = f" ({self.status_name})" if self.status_name else ""
         return f"{number}{when}{self.away.name} @ {self.home.name}{status}"
 
-
-STAT_KEYS = ["pa", "ab", "r", "h", "doubles", "triples", "hr", "rbi", "bb", "k", "hbp", "sf", "sh",
-             "sb", "lob"]
 
 # Códigos de jugada de EJPMX -> los del scorecard (ponches: S tirándole, C cantado).
 SERVER_RESULTS = {"KS": "K", "KC": "ꓘ", "KDS": "K+", "KDC": "ꓘ+"}
@@ -168,7 +168,7 @@ class PlayInfo:
 
 @dataclass
 class BattingLine:
-    """Renglón de estadísticas de un jugador en el partido (del servidor).
+    """Renglón de un jugador en el lineup del partido (del servidor).
     ``player_id`` None = renglón sin jugador del roster (nombre provisional)."""
 
     player_id: int | None
@@ -177,7 +177,6 @@ class BattingLine:
     batting_order: int | None = None
     sub_order: int = 0
     position: str = ""
-    stats: dict[str, int] = field(default_factory=dict)
     entered_inning: int | None = None
     plays: list[PlayInfo] = field(default_factory=list)
     row: int | None = None  # renglón en el servidor (1.., los cambios cuentan)
@@ -189,7 +188,6 @@ class BattingLine:
                    str(d.get("name") or ""), str(d.get("number") or ""),
                    None if order is None else int(order), int(d.get("sub_order") or 0),
                    str(d.get("position") or ""),
-                   {k: int(d.get(k) or 0) for k in STAT_KEYS},
                    None if entered is None else int(entered),
                    [PlayInfo.from_dict(p) for p in d.get("plays", [])],
                    None if d.get("row") is None else int(d["row"]))

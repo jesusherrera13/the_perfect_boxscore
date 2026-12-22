@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import re
 
-from boxscore.ejp_api import SERVER_RESULTS, GameSide
+from boxscore.ejp_api import SERVER_RESULTS, GameDetail, GameSide
 from boxscore.models import (
     HITS,
     INNINGS,
+    MAX_INNINGS,
     ON_BASE,
     OTHER,
     OUTS,
@@ -21,7 +22,7 @@ from boxscore.models import (
     PlateAppearance,
     TeamGame,
 )
-from boxscore.scorecard import batter_line, compute_innings, pitching_lines
+from boxscore.scorecard import batter_line, compute_innings, last_played_inning, pitching_lines
 from boxscore.widgets.uppercase import cap_name
 
 KNOWN_RESULTS = set(HITS) | set(ON_BASE) | set(OUTS) | set(OTHER)
@@ -54,7 +55,14 @@ def notation_from_server(result: str, notation: str) -> str:
 
 
 # ------------------------------------------------------- servidor -> app
-def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
+def game_innings(detail: GameDetail) -> int:
+    """Entradas con las que se abre el partido: 9, o más si hay extra innings."""
+    played = [p.inning for side in (detail.away, detail.home) for line in side.batting
+              for p in line.plays]
+    return min(max(INNINGS, detail.info.innings or 0, *played), MAX_INNINGS)
+
+
+def game_team(side: GameSide, errors: int | None = None, innings: int = INNINGS) -> TeamGame:
     """Equipo del partido del servidor con su lineup (titulares por turno al
     bat y sus sustitutos) y las jugadas ya capturadas; los turnos sin dato
     quedan vacíos."""
@@ -86,11 +94,11 @@ def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
     for _, plays in placed:
         per_inning: dict[int, int] = {}
         for info in plays:
-            if info.result in KNOWN_RESULTS and 1 <= info.inning <= INNINGS:
+            if info.result in KNOWN_RESULTS and 1 <= info.inning <= innings:
                 per_inning[info.inning] = per_inning.get(info.inning, 0) + 1
         for inning, n in per_inning.items():
             rounds[inning] = max(rounds.get(inning, 1), n)
-    team.columns = [i for i in range(1, INNINGS + 1) for _ in range(rounds.get(i, 1))]
+    team.columns = [i for i in range(1, innings + 1) for _ in range(rounds.get(i, 1))]
     for batter, _ in placed:
         if batter.entered_inning is not None:
             batter.entered_inning = team.first_column(batter.entered_inning)
@@ -101,7 +109,7 @@ def game_team(side: GameSide, errors: int | None = None) -> TeamGame:
         slot_idx = next(i for i, s in enumerate(team.lineup) if any(b is batter for b in s))
         seen: dict[int, int] = {}  # entrada -> turnos ya puestos
         for info in plays:
-            if info.result not in KNOWN_RESULTS or not 1 <= info.inning <= INNINGS:
+            if info.result not in KNOWN_RESULTS or not 1 <= info.inning <= innings:
                 continue
             turn = seen.get(info.inning, 0)
             seen[info.inning] = turn + 1
@@ -333,15 +341,19 @@ def lineup_problems(*teams: TeamGame) -> list[str]:
     return problems
 
 
-def scorecard_payload(away: TeamGame, home: TeamGame) -> dict:
+def scorecard_payload(away: TeamGame, home: TeamGame, finished: bool | None = None) -> dict:
     """Cuerpo de ``PUT /api/boxscore/games/{id}``.
 
     El servidor recalcula R, H y la línea por entrada a partir de las jugadas
     (como en la captura Scorecard de la web); los totales van porque los pide
-    su validación."""
+    su validación. ``finished`` (botón Terminar): True = Final con las entradas
+    jugadas; False = se reanudó; None = no se manda (el sitio decide el estado)."""
     if away.team_id is None or home.team_id is None:
         raise ValueError("El partido no está ligado a eljuegoperfecto.com")
-    payload: dict = {"innings": INNINGS}
+    played = last_played_inning(away, home) if finished else 0
+    payload: dict = {"innings": played or away.innings}
+    if finished is not None:
+        payload["finished"] = finished
     for key, team in (("away", away), ("home", home)):
         states = compute_innings(team)
         payload[f"{key}_score"] = sum(st.runs for st in states)

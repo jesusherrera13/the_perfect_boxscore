@@ -5,7 +5,8 @@ import os
 
 from dataclasses import dataclass, field
 
-INNINGS = 9
+INNINGS = 9        # entradas reglamentarias
+MAX_INNINGS = 30   # con extra innings (el máximo que acepta el servidor)
 LINEUP_SIZE = 9
 POSITIONS = ["C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH"]
 
@@ -386,6 +387,30 @@ class TeamGame:
     @property
     def n_columns(self) -> int:
         return len(self.columns)
+
+    @property
+    def innings(self) -> int:
+        """Entradas del partido: 9, o más si hay extra innings."""
+        return self.columns[-1]
+
+    def add_inning(self) -> None:
+        """Agrega un extra inning al final."""
+        self.columns.append(self.innings + 1)
+
+    def remove_extra_inning(self) -> None:
+        """Quita el último extra inning con todo lo capturado en él: las jugadas,
+        la entrada de los sustitutos que entraron ahí y los relevistas que
+        entraron a lanzar en esa entrada."""
+        last = self.innings
+        if last <= INNINGS:
+            return
+        first = self.first_column(last)
+        for b in self.batters():
+            b.plays = {c: p for c, p in b.plays.items() if c < first}
+            if b.entered_inning is not None and b.entered_inning >= first:
+                b.entered_inning = None
+        self.pitchers[1:] = [p for p in self.pitchers[1:] if (p.entered_inning or 1) < last]
+        del self.columns[first - 1:]
 
     def inning_of(self, column: int) -> int:
         """Entrada a la que pertenece la columna (fuera de rango: la misma)."""

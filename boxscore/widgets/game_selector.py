@@ -1,25 +1,19 @@
-"""Barra «Torneo / Partido» (arriba del marcador) y ventana con las
-estadísticas del partido que vienen de eljuegoperfecto.com."""
+"""Barra «Torneo / Partido» (arriba del marcador) con el botón Terminar."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QComboBox,
-    QDialog,
     QFrame,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QPushButton,
     QSizePolicy,
-    QTableWidget,
-    QTableWidgetItem,
-    QTabWidget,
-    QVBoxLayout,
     QWidget,
 )
 
-from boxscore.ejp_api import GameDetail, GameInfo, GameSide, Tournament
+from boxscore import i18n
+from boxscore.ejp_api import GameInfo, Tournament
 
 TOURNAMENT_PLACEHOLDER = "Selecciona un torneo"
 GAME_PLACEHOLDER = "Selecciona un partido"
@@ -30,7 +24,7 @@ class GameSelector(QFrame):
 
     tournament_selected = Signal(object)
     game_selected = Signal(object)
-    stats_requested = Signal()
+    finish_requested = Signal()  # Terminar (o Reanudar, si ya se terminó)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -41,10 +35,10 @@ class GameSelector(QFrame):
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
             combo.setMinimumContentsLength(24)
             combo.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.stats_button = QPushButton("Estadísticas", objectName="lineupAction")
-        self.stats_button.setToolTip("Estadísticas del partido en eljuegoperfecto.com")
-        self.stats_button.setEnabled(False)
-        self.stats_button.clicked.connect(self.stats_requested)
+        self.finish_button = QPushButton(objectName="lineupAction")
+        self.finish_button.clicked.connect(lambda *_: self.finish_requested.emit())
+        self.set_finished(False, False)
+        i18n.hub.changed.connect(lambda *_: self.set_finished(*self._finish_state))
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
@@ -54,7 +48,7 @@ class GameSelector(QFrame):
         layout.addSpacing(12)
         layout.addWidget(QLabel("Partido", objectName="selectorLabel"))
         layout.addWidget(self.game_combo)
-        layout.addWidget(self.stats_button)
+        layout.addWidget(self.finish_button)
         layout.addStretch(1)
 
         self.tournament_combo.activated.connect(
@@ -79,7 +73,6 @@ class GameSelector(QFrame):
             self.game_combo.addItem(g.label(), g.id)
         self.game_combo.setCurrentIndex(max(self.game_combo.findData(selected), 0))
         self.game_combo.setEnabled(bool(games))
-        self.stats_button.setEnabled(self.game_id() is not None)
 
     def tournament_id(self) -> int | None:
         return self.tournament_combo.currentData()
@@ -89,70 +82,13 @@ class GameSelector(QFrame):
 
     def select_game(self, game_id: int | None) -> None:
         self.game_combo.setCurrentIndex(max(self.game_combo.findData(game_id), 0))
-        self.stats_button.setEnabled(self.game_id() is not None)
 
-
-# ------------------------------------------------------------------ stats
-STAT_COLUMNS = [("#", "number"), ("Jugador", "name"), ("Pos", "position"),
-                ("PA", "pa"), ("AB", "ab"), ("R", "r"), ("H", "h"), ("2B", "doubles"),
-                ("3B", "triples"), ("HR", "hr"), ("RBI", "rbi"), ("BB", "bb"), ("K", "k"),
-                ("HBP", "hbp"), ("SF", "sf"), ("SH", "sh"), ("SB", "sb"), ("LOB", "lob"),
-                ("AVG", "avg")]
-
-
-def side_table(side: GameSide) -> QTableWidget:
-    rows = side.batting
-    table = QTableWidget(len(rows) + 1, len(STAT_COLUMNS))
-    table.setHorizontalHeaderLabels([c for c, _ in STAT_COLUMNS])
-    table.verticalHeader().setVisible(False)
-    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-    totals: dict[str, int] = {}
-    for r, line in enumerate(rows):
-        for c, (_, key) in enumerate(STAT_COLUMNS):
-            if key == "name":
-                text = ("└ " if line.sub_order else "") + line.name
-            elif key in ("number", "position"):
-                text = getattr(line, key)
-            elif key == "avg":
-                ab, h = line.stats.get("ab", 0), line.stats.get("h", 0)
-                text = f"{h / ab:.3f}".lstrip("0") if ab else ".000"
-            else:
-                value = line.stats.get(key, 0)
-                totals[key] = totals.get(key, 0) + value
-                text = str(value)
-            item = QTableWidgetItem(text)
-            if key != "name":
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            table.setItem(r, c, item)
-    last = len(rows)
-    for c, (_, key) in enumerate(STAT_COLUMNS):
-        text = "Totales" if key == "name" else (str(totals.get(key, 0)) if key in totals else "")
-        item = QTableWidgetItem(text)
-        font = item.font()
-        font.setBold(True)
-        item.setFont(font)
-        if key != "name":
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        table.setItem(last, c, item)
-    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-    table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-    return table
-
-
-class GameStatsDialog(QDialog):
-    """Estadísticas de bateo del partido en eljuegoperfecto.com, por equipo."""
-
-    def __init__(self, detail: GameDetail, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setWindowTitle(f"Estadísticas · {detail.info.label()}")
-        tabs = QTabWidget()
-        for side in (detail.away, detail.home):
-            if side.batting:
-                tabs.addTab(side_table(side), side.team.name)
-            else:
-                empty = QLabel("Sin estadísticas capturadas para este equipo.",
-                               alignment=Qt.AlignmentFlag.AlignCenter)
-                tabs.addTab(empty, side.team.name)
-        layout = QVBoxLayout(self)
-        layout.addWidget(tabs)
-        self.resize(820, 420)
+    def set_finished(self, finished: bool, enabled: bool) -> None:
+        """Terminar / Reanudar. ``enabled``: hay jugadas capturadas."""
+        self._finish_state = (finished, enabled)
+        self.finish_button.setText(i18n.tr("Reanudar" if finished else "Terminar"))
+        self.finish_button.setToolTip(i18n.tr(
+            "Vuelve a abrir el partido para seguir capturando" if finished
+            else "Da por terminado el partido con las entradas jugadas (pactado a menos "
+                 "entradas, por tiempo…)"))
+        self.finish_button.setEnabled(enabled)

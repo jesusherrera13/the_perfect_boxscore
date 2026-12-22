@@ -135,7 +135,7 @@ def test_login_and_queries_send_client_header_and_token(server):
     assert [t.name for t in client.tournaments()] == ["Liga"]
     detail = client.game(9)
     assert detail.info.label() == "J1 · 2026-12-05 19:00 · Venados @ Tomateros (Final)"
-    assert detail.away.batting[0].stats["h"] == 2
+    assert detail.away.batting[0].player_id == 1
     assert detail.away.roster[0].label() == "#7 Jesús Herrera (2B)"
 
     client.logout()

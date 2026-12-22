@@ -111,6 +111,37 @@ EN_TEXTS = {
     "Idioma de las etiquetas y de la nomenclatura de las estadísticas":
         "Language of the labels and the stats abbreviations",
     "Final": "Final",
+    "Pitcher": "Pitcher",
+    "En turno": "At bat",
+    "En espera": "On deck",
+    "En dugout": "In the hole",
+    # Terminar y extra innings
+    "Terminar": "End game",
+    "Reanudar": "Resume",
+    "Vuelve a abrir el partido para seguir capturando": "Reopens the game to keep scoring",
+    "Da por terminado el partido con las entradas jugadas (pactado a menos entradas, por tiempo…)":
+        "Ends the game with the innings played (shorter game, time limit…)",
+    "Terminar partido": "End game",
+    "El partido quedará como Final con {n} entradas:\n{away} {away_runs} - {home_runs} {home}\n\n"
+    "Ya no se podrá capturar en las entradas que faltan. Con «Reanudar» se vuelve a abrir.\n\n¿Terminar?":
+        "The game will be Final with {n} innings:\n{away} {away_runs} - {home_runs} {home}\n\n"
+        "The remaining innings will be locked. Use “Resume” to reopen it.\n\nEnd the game?",
+    "+ Extra": "+ Extra",
+    "− Extra": "− Extra",
+    "El partido ya tiene el máximo de {n} entradas.": "The game already has the maximum of {n} innings.",
+    "Primero captura completas las {n} entradas de los dos equipos.":
+        "Complete the {n} innings of both teams first.",
+    "Sólo hay extra innings si el marcador está empatado.": "Extra innings require a tied score.",
+    "El partido ya terminó: presiona «Reanudar» para agregar o quitar entradas.":
+        "The game has ended: press “Resume” to add or remove innings.",
+    "Agrega la {inning} entrada a los dos equipos": "Adds the {inning} inning for both teams",
+    "Quita la {inning} entrada de los dos equipos": "Removes the {inning} inning from both teams",
+    "El partido no tiene extra innings": "The game has no extra innings",
+    "Quitar extra inning": "Remove extra inning",
+    "Se quitará la {inning} entrada y se borrarán las estadísticas capturadas en ella de los dos "
+    "equipos: jugadas, carreras y relevistas que entraron en esa entrada.\n\nNo se puede deshacer. ¿Quitarla?":
+        "The {inning} inning will be removed along with the stats captured in it for both teams: "
+        "plays, runs and relievers who entered in that inning.\n\nThis cannot be undone. Remove it?",
     "Bateadores": "Batters",
     "Lanzadores": "Pitchers",
     # Roster

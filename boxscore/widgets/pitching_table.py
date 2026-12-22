@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from boxscore import i18n
 from boxscore.ejp_api import RosterPlayer
-from boxscore.models import INNINGS, Pitcher, PitcherLine, TeamGame
+from boxscore.models import Pitcher, PitcherLine, TeamGame
 from boxscore.scorecard import pitcher_er, pitching_lines, pitching_totals
 from boxscore.widgets.icons import make_icon
 from boxscore.widgets.name_search import search_in_combo
@@ -243,9 +243,10 @@ class PitchingPanel(QWidget):
         layout.addWidget(name, 1)
         if row:
             inning = QComboBox(objectName="enteredInning")
-            inning.addItems([str(i) for i in range(1, INNINGS + 1)])
+            inning.addItems([str(i) for i in range(1, self.team.innings + 1)])
             inning.setToolTip("Entrada en que entró a lanzar")
-            inning.setCurrentIndex(min(max((pitcher.entered_inning or 1) - 1, 0), INNINGS - 1))
+            inning.setCurrentIndex(min(max((pitcher.entered_inning or 1) - 1, 0),
+                                       self.team.innings - 1))
             inning.currentIndexChanged.connect(lambda i, p=pitcher: self._set_entry(p, inning=i + 1))
             outs = QComboBox(objectName="enteredOuts")
             outs.addItems([i18n.tr(o) for o in OUTS_OPTIONS])
