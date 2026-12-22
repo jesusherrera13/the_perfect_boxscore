@@ -30,6 +30,7 @@ Está hecha en Python con PySide6 (Qt 6) y corre en Windows y Linux.
 - **PDF.** Una página por equipo en tamaño carta horizontal. *PDF Scorecard* lleva las casillas por entrada; *PDF Scoreboard* sólo lleva jugadores y estadísticas. Incluye vista previa.
 - **Idiomas.** La interfaz está en español o en inglés. El idioma se elige en el selector de la barra superior, se aplica al momento y se guarda con el partido. Las abreviaturas siguen la nomenclatura de cada idioma: en español se usan las de los box scores de las ligas mexicanas (RO, BR, CP, QB, BO, GP, FS, TS…) y en inglés las de MLB (GO, SB, RBI, LOB, FC, HBP, SF, SH…). En el partido guardado y en lo que se envía a eljuegoperfecto.com siempre van los códigos en inglés, así que cambiar de idioma no altera los datos.
 - **Glosario de jugadas.** El botón de glosario, junto a los de PDF, abre la vista previa de un PDF tamaño carta con todas las abreviaturas, desde la que se puede guardar. Viene agrupado en hits, embasado, outs, otras jugadas, notación de la casilla (6-3, F8, DP, PK…) y posiciones. Las abreviaturas salen en el idioma elegido y las descripciones siempre en español. El archivo se llama `glosario_jugadas_es.pdf` o `glosario_jugadas_en.pdf`.
+- **Inicio de sesión.** Al abrir la app aparece el login (con *Cancelar* se trabaja sin sesión). Si se marca *Recordar*, la siguiente vez entra sola y vuelve al último torneo y partido. Se guarda el token, nunca la contraseña, y en Windows va cifrado. *Archivo > Cerrar sesión* borra la sesión guardada.
 - **El Juego Perfecto.** Con sesión iniciada (*Archivo > Login…*):
   - se eligen el torneo y el partido;
   - los rosters se descargan y quedan disponibles sin internet;
@@ -112,6 +113,7 @@ boxscore/
   scorecard.py          reglas del scorecard y estadísticas
   storage.py            guardado del partido en JSON (normal / portable)
   rosters.py            rosters descargados
+  session_store.py      sesión recordada y último torneo y partido
   ejp_api.py            cliente de la API de eljuegoperfecto.com
   ejp_sync.py           sincronización de jugadas y fotos
   photos.py             recorte de las fotos que se suben

@@ -29,3 +29,7 @@ Portable: crea un archivo vacío llamado "portable" junto al ejecutable y el
           partido se guardará en esa misma carpeta:
 
     touch portable
+
+Si marcas "Recordar" al iniciar sesión, la app entra sola la siguiente vez y
+abre el último torneo y partido. La sesión (no la contraseña) queda junto al
+partido en sesion.dat, y se borra con Archivo > Cerrar sesión.

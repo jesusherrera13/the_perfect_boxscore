@@ -58,6 +58,13 @@ class Column:
     center: bool = False
     sort: Callable[[Any], Any] | None = None   # por omisión, el texto sin acentos
     color: Callable[[Any], str] | None = None
+    searchable: bool = True             # False = el buscador no la toma en cuenta
+
+
+def owner_column() -> Column:
+    """No entra al buscador: casi siempre es el mismo usuario en todos los
+    renglones y su nombre haría coincidir a todos."""
+    return Column("Propietario", lambda r: r.owner or "—", 170, searchable=False)
 
 
 def active_column() -> Column:
@@ -138,7 +145,9 @@ class CrudWindow(QDialog):
         page_menu = QMenu(self)
         self.page_menu(page_menu)
         self.actions_button.setMenu(page_menu)
-        self.actions_button.setVisible(not page_menu.isEmpty())
+        # Sólo se oculta: mostrarlo antes de estar en la ventana lo abre suelto un instante.
+        if page_menu.isEmpty():
+            self.actions_button.hide()
 
         self.top = QHBoxLayout()
         self.top.setSpacing(8)
@@ -267,8 +276,9 @@ class CrudWindow(QDialog):
         words = normalize(self.search.text()).split()
         rows = self.filter_rows(self.rows)
         if words:
+            cols = [c for c in self.cols if c.searchable]
             rows = [r for r in rows
-                    if all(w in normalize(" ".join(c.text(r) for c in self.cols)) for w in words)]
+                    if all(w in normalize(" ".join(c.text(r) for c in cols)) for w in words)]
         if self._sort is not None:
             col = self.cols[self._sort[0]]
             rows = sorted(rows, key=col.sort or (lambda r: normalize(col.text(r))),

@@ -101,6 +101,10 @@ def ground_out_tip(code: str, group: str) -> str:
         return f"Rodado a {fielder}, out desatendido"
     return f"Rodado a {fielder}, tira a {FIELDERS[code[-1]]}: out en {BASE_OF_GROUP[group]}"
 # En estas jugadas la anotación es una secuencia (6-3, 4-6-3); en las demás, una ubicación.
+# Botón del corredor puesto out en la jugada de un bateador posterior.
+DP_OUT_TIP = "Out en doble play: lo forzaron en la jugada de un bateador posterior"
+FC_OUT_TIP = ("Out en bola ocupada: lo forzaron en la jugada de un bateador posterior.\n"
+              "Apágalo si el out fue otro corredor")
 SEQUENCE_RESULTS = {"GO", "DP", "FC", "SH", "ROE"}
 # Jugadas con anotación de fildeo (a dónde fue la bola o quién la jugó). Sin
 # anotación: bases por bolas, golpe y ponches.
@@ -320,8 +324,7 @@ class PlayEditor(QFrame):
         self.pickoff_edit.setFixedWidth(60)
         self.pickoff_edit.setToolTip("Secuencia del revire: 1-3, 1-6, 1-4, 2-3, 2-6, 1-6-4...")
         self.pickoff_edit.textEdited.connect(self._on_pickoff_text)
-        self.dp_out_button = _button("DP", tip="Out en doble play: lo forzaron en la "
-                                               "jugada de un bateador posterior")
+        self.dp_out_button = _button("DP", tip=DP_OUT_TIP)
         self.dp_out_button.toggled.connect(self._on_dp_out)
         # Robos: varios en el mismo turno (no exclusivos).
         self.steal_buttons: dict[int, QPushButton] = {}
@@ -716,12 +719,16 @@ class PlayEditor(QFrame):
         self.pickoff.setEnabled(runs_bases and not play.dp_out)
         self.dp_out_button.blockSignals(True)
         self.dp_out_button.setChecked(play.dp_out)
+        # El corredor forzado en una bola ocupada no es doble play: el botón dice BO.
+        forced = play.dp_out and play.dp_out_in == "FC"
+        self.dp_out_button.setText(i18n.play_text("FC") if forced else "DP")
+        self.dp_out_button.setToolTip(FC_OUT_TIP if forced else DP_OUT_TIP)
         self.dp_out_button.blockSignals(False)
         self.dp_out_button.setEnabled(runs_bases and (play.dp_out or
                                                       (self._dp_available and not play.out_on_base)))
         # Corredor out en DP: se anota su parte de la jugada (6-4, 4-6...).
-        self.dp_out_caption.setVisible(play.dp_out)
-        self.dp_out_row.setVisible(play.dp_out)
+        self.dp_out_caption.setVisible(play.dp_out and not forced)
+        self.dp_out_row.setVisible(play.dp_out and not forced)
         self.dp_notation_group.setExclusive(False)
         for btn in self.dp_notation_group.buttons():
             btn.setChecked(btn.property("code") == play.dp_notation)

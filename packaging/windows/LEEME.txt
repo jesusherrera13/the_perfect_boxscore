@@ -18,6 +18,9 @@ Portable: crea un archivo vacío llamado "portable" (sin extensión) junto a
           ThePerfectBoxscore.exe y el partido se guardará en esa misma carpeta.
 Los rosters descargados de eljuegoperfecto.com (Archivo > Login…) se guardan
 junto al partido en rosters.json, y se pueden usar sin internet.
+Si marcas "Recordar" al iniciar sesión, la app entra sola la siguiente vez y
+abre el último torneo y partido. La sesión (no la contraseña) queda junto al
+partido en sesion.dat, y se borra con Archivo > Cerrar sesión.
 Con sesión iniciada y un partido elegido en Torneo / Partido, cada cambio de
 jugadores o jugadas se guarda en la computadora y se envía también al sitio
 (abajo a la derecha se ve si quedó sincronizado o el error del sitio).

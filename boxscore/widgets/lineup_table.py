@@ -62,6 +62,7 @@ from boxscore.scorecard import (
     compute_innings,
     dp_batter_for,
     dp_candidates,
+    fc_out_already_marked,
     inning_texts,
     mark_finished,
     mark_game_over,
@@ -1361,7 +1362,8 @@ class LineupPanel(QWidget):
 
     def _on_dp_out_toggled(self, checked: bool) -> None:
         """Botón DP en el turno del corredor: lo enlaza (o desenlaza) como el
-        otro out del DP del bateador posterior."""
+        otro out del DP del bateador posterior. Si fue el forzado en una bola
+        ocupada, al apagarlo deja de ser el out de esa jugada."""
         cur = self.table.current()
         if cur is None:
             return
@@ -1373,13 +1375,14 @@ class LineupPanel(QWidget):
                 dp_slot, column = found
                 team.active_batter(dp_slot, column).play(column).dp_runner = slot
         else:
-            # El DP pudo ser en esta columna o, en una vuelta al orden, en la siguiente.
+            # El DP (o la bola ocupada) pudo ser en esta columna o, en una vuelta al orden, en la siguiente.
             columns = [st.column for st in states[inning - 1:]
                        if st.inning == states[inning - 1].inning]
             for column in columns:
                 for s in range(LINEUP_SIZE):
                     play = team.active_batter(s, column).plays.get(column)
-                    if play is not None and play.result == "DP" and play.dp_runner == slot:
+                    if (play is not None and play.result in RUNNER_OUT_RESULTS
+                            and play.dp_runner == slot):
                         play.dp_runner = None
         self.table.play_changed()
 
@@ -1412,7 +1415,11 @@ class LineupPanel(QWidget):
         if play.result in RUNNER_OUT_RESULTS:
             team = self.table.team
             candidates = dp_candidates(team, self.table.states, slot, inning)
-            if play.dp_runner is None and len(candidates) == 1:
+            # En un FC con el corredor ya marcado "Out en base", ese fue el out: el que
+            # queda en base no se toca.
+            marked = play.result == "FC" and fc_out_already_marked(
+                team, self.table.states, slot, inning)
+            if play.dp_runner is None and len(candidates) == 1 and not marked:
                 # Un solo corredor en base: él fue el otro out (o el forzado en el FC).
                 play.dp_runner = next(iter(candidates))
                 self.table.play_changed(merge=True)  # vuelve a llamar a _refresh_editor

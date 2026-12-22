@@ -524,6 +524,20 @@ def dp_candidates(team: TeamGame, states: list[InningState], slot: int,
     return found
 
 
+def fc_out_already_marked(team: TeamGame, states: list[InningState], slot: int,
+                          inning: int) -> bool:
+    """El out de la bola ocupada de ``slot`` ya está en el turno del corredor: se
+    marcó "Out en base" (sin revire ni pisa y corre, que son otra jugada) y no es
+    el de otra bola ocupada anterior."""
+    marked = False
+    for _, _, play in inning_sequence(team, states, slot, inning):
+        if play.result == "FC" and play.dp_runner is None:
+            marked = False  # ese out fue el de esta otra bola ocupada
+        if play.out_on_base and not play.picked_off and not play.tag_out_notation:
+            marked = True
+    return marked
+
+
 def last_played_cell(states: list[InningState]) -> tuple[int, int] | None:
     """(turno, entrada) de la última jugada capturada en el orden del juego."""
     for state in reversed(states):

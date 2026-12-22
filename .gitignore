@@ -16,5 +16,6 @@ boxscore/_build_info.py
 # Partido y rosters guardados localmente (datos de prueba / del usuario)
 partido.json
 rosters.json
+sesion.dat
 *.danado.json
 portable

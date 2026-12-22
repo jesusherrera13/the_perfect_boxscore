@@ -4,6 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -21,9 +22,11 @@ class LoginDialog(QDialog):
     """Pide usuario y contraseña y se autentica con ``client``.
 
     Si el login es correcto, el diálogo se cierra con ``accept()`` y la sesión
-    queda en ``self.session`` (y en ``client.session``)."""
+    queda en ``self.session`` (y en ``client.session``). ``remember_check`` dice
+    si el usuario quiere que la app entre sola la siguiente vez."""
 
-    def __init__(self, client: EjpClient, parent: QWidget | None = None, usuario: str = ""):
+    def __init__(self, client: EjpClient, parent: QWidget | None = None, usuario: str = "",
+                 remember: bool = False):
         super().__init__(parent)
         self.setObjectName("loginDialog")
         self.setWindowTitle("Login")
@@ -44,6 +47,10 @@ class LoginDialog(QDialog):
         form = QFormLayout()
         form.addRow("Usuario", self.user_edit)
         form.addRow("Contraseña", self.password_edit)
+        self.remember_check = QCheckBox("Recordar", objectName="rememberCheck")
+        self.remember_check.setToolTip("Entrar automáticamente la próxima vez que abras la app")
+        self.remember_check.setChecked(remember)
+        form.addRow("", self.remember_check)
 
         self.error_label = QLabel(objectName="loginError")
         self.error_label.setWordWrap(True)

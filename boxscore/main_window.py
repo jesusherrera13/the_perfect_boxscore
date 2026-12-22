@@ -47,6 +47,7 @@ from boxscore.scorecard import (
     pending_cell,
 )
 from boxscore.rosters import FILE_NAME as ROSTERS_FILE, RosterStore
+from boxscore.session_store import FILE_NAME as SESSION_FILE, SavedSession, SessionStore
 from boxscore.storage import GameStorage, SavedGame, current_cell
 from boxscore.widgets.crud_window import CrudWindow
 from boxscore.widgets.game_selector import GameSelector
@@ -91,6 +92,11 @@ class MainWindow(QMainWindow):
         self._game_ref: tuple[int | None, int | None] = (None, None)  # (torneo, partido)
         self._finished: bool | None = None  # botón Terminar (ver SavedGame.finished)
         self._last_user = DEFAULT_LOGIN_USER
+        # Sesión recordada (casilla «Recordar» del login), junto al partido.
+        self.sessions = (SessionStore(storage.path.with_name(SESSION_FILE))
+                         if storage is not None else None)
+        self._remember = False
+        self._last_ref: tuple[int | None, int | None] = (None, None)  # último (torneo, partido) usado
         self.setWindowTitle(APP_NAME)
         # Archivo va primero en la barra de menús.
         self.file_menu = self.menuBar().addMenu("Archivo")
@@ -364,20 +370,59 @@ class MainWindow(QMainWindow):
         session = self.client.session
         self.setWindowTitle(f"{APP_NAME} — {session.user_name}" if session else APP_NAME)
 
-    def _api(self, call, *args):
+    def _api(self, call, *args, retry: bool = False):
         """Llama a la API con cursor de espera. Ante un error avisa y regresa
-        None; si la sesión expiró, deja la app como sin sesión."""
+        None; si la sesión expiró, deja la app como sin sesión. Con ``retry``
+        el aviso ofrece reintentar."""
         QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             result = call(*args)
         except ApiError as exc:
             QGuiApplication.restoreOverrideCursor()
+            if retry and self.client.session is not None:
+                buttons = QMessageBox.StandardButton
+                if QMessageBox.warning(self, APP_NAME, str(exc), buttons.Retry | buttons.Cancel,
+                                       buttons.Retry) == buttons.Retry:
+                    return self._api(call, *args, retry=True)
+                return None
             QMessageBox.warning(self, APP_NAME, str(exc))
             if self.client.session is None:
                 self._set_logged_in(False)
             return None
         QGuiApplication.restoreOverrideCursor()
         return result
+
+    def start_session(self) -> None:
+        """Al abrir la app: entra con la sesión recordada y vuelve al último
+        torneo y partido; si no hay (o ya expiró), muestra el login."""
+        saved = self.sessions.load() if self.sessions is not None else None
+        if saved is not None and saved.base_url == getattr(self.client, "base_url", ""):
+            self.client.session = saved.session
+            self._remember = True
+            self._last_user = saved.usuario or self._last_user
+            self._last_ref = (saved.tournament_id, saved.game_id)
+            self._set_logged_in(True)
+            self.load_tournaments()
+        if self.client.session is None:
+            self._login()  # el partido guardado se conserva: no hay nada que confirmar
+
+    def _save_session(self) -> None:
+        """Guarda la sesión con el último torneo y partido, si se pidió recordarla."""
+        if self.sessions is None or not self._remember or self.client.session is None:
+            return
+        try:
+            self.sessions.save(SavedSession(self.client.session, self._last_user,
+                                            getattr(self.client, "base_url", ""), *self._last_ref))
+        except OSError as exc:
+            self.statusBar().showMessage(f"No se pudo recordar la sesión: {exc}", 8000)
+
+    def _forget_session(self) -> None:
+        if self.sessions is None:
+            return
+        try:
+            self.sessions.clear()
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"No se pudo borrar la sesión guardada:\n{exc}")
 
     def show_login(self) -> None:
         if self.client.session is not None:
@@ -389,15 +434,22 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
-        dialog = LoginDialog(self.client, self, usuario=self._last_user)
+        self._login()
+
+    def _login(self) -> None:
+        dialog = LoginDialog(self.client, self, usuario=self._last_user, remember=self._remember)
         if dialog.exec() != LoginDialog.DialogCode.Accepted:
             return
         self._last_user = dialog.user_edit.text().strip()
+        self._remember = dialog.remember_check.isChecked()
+        self._save_session()
         self._set_logged_in(True)
         self.load_tournaments()
 
     def logout(self) -> None:
         self.client.logout()
+        self._remember = False
+        self._last_ref = (None, None)
         self._set_logged_in(False)
 
     def _set_logged_in(self, logged: bool) -> None:
@@ -408,6 +460,7 @@ class MainWindow(QMainWindow):
         self.selector.setVisible(logged)
         self.modules_menu.menuAction().setVisible(logged)
         if not logged:
+            self._forget_session()  # se cerró o expiró: el token ya no sirve
             self._tournaments = []
             self.selector.set_tournaments([])
             self._sync_timer.stop()
@@ -501,25 +554,36 @@ class MainWindow(QMainWindow):
         self._apply_rosters()
 
     def load_tournaments(self) -> None:
-        tournaments = self._api(self.client.tournaments)
+        tournaments = self._api(self.client.tournaments, retry=True)
         if tournaments is None:
             return
         self._tournaments = tournaments
         tournament_id, game_id = self._game_ref
+        reopen = None  # último partido usado, si el abierto está en blanco
+        if game_id is None and tournament_id is None:
+            tournament_id, reopen = self._last_ref
+            if self._has_captured_data():
+                reopen = None
         known = tournament_id in {t.id for t in tournaments}
         self.selector.set_tournaments(tournaments, tournament_id if known else None)
         if known:  # el partido abierto viene de un torneo: se preselecciona
-            self.select_tournament(tournament_id, keep_game=game_id)
+            self.select_tournament(tournament_id, keep_game=game_id or reopen)
+            if reopen is not None and self.selector.game_id() == reopen:
+                self.select_game(reopen)
 
     def select_tournament(self, tournament_id: int | None, keep_game: int | None = None) -> None:
         """Carga los partidos del torneo y guarda sus rosters en la computadora."""
         if tournament_id is None:
             self.selector.set_games([])
+            self._last_ref = (None, None)
+            self._save_session()
             return
         games = self._api(self.client.games, tournament_id)
         if games is None:
             return
         self.selector.set_games(games, keep_game)
+        self._last_ref = (tournament_id, self.selector.game_id())
+        self._save_session()
         rosters = self._api(self.client.rosters, tournament_id)
         if rosters:
             for team, players in rosters:
@@ -565,6 +629,8 @@ class MainWindow(QMainWindow):
                           game_id=detail.info.id)
         self._build(saved)
         self.selector.select_game(detail.info.id)
+        self._last_ref = self._game_ref
+        self._save_session()
         self.save()
         self._sync_timer.stop()
         self._last_pushed = self._sync_body()  # lo que se cargó ya está en el sitio
@@ -714,6 +780,8 @@ class MainWindow(QMainWindow):
         self._save_timer.stop()
         if self.storage is not None:
             self.storage.clear()
+        self._last_ref = (self._last_ref[0], None)  # al abrir no se regresa al partido descartado
+        self._save_session()
         lang = i18n.language()  # el juego nuevo sigue en el idioma elegido
         self._build(SavedGame(away=TeamGame(name=self._default_name("away", lang)),
                               home=TeamGame(name=self._default_name("home", lang)),
