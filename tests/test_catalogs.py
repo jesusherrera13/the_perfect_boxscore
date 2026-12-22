@@ -7,8 +7,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QDate, QTime
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QDate, QEvent, QObject, QTime
+from PySide6.QtWidgets import QApplication, QWidget
 
 from boxscore import i18n
 from boxscore.ejp_api import (
@@ -236,6 +236,19 @@ def menu_texts(menu):
     return [a.text() for a in menu.actions() if not a.isSeparator()]
 
 
+def test_search_ignores_the_owner(app):
+    client = CatalogClient()
+    for row in client.player_rows + client.team_rows:
+        row.owner = "Luis Franco"
+    w = opened(PlayersWindow(client))
+    w.search.setText("luis")
+    assert [p.first_name for p in w.visible_rows] == ["Luis"]
+    teams = opened(TeamsWindow(client, None, [Tournament(1, "Liga")], 1))
+    teams.search.setText("luis")
+    assert teams.visible_rows == []
+    assert teams.table.horizontalHeaderItem(4).text() == "Propietario"  # se sigue viendo
+
+
 def test_players_table_searches_without_accents_and_sorts(app):
     w = opened(PlayersWindow(CatalogClient()))
     assert w.table.rowCount() == 3 and w.note.text() == "3 registros"
@@ -375,6 +388,36 @@ def test_menus_only_with_session_and_translated(app, tmp_path, monkeypatch):
     window.logout()
     assert visible() == ["Archivo", "Ayuda"]
     window.close()
+
+
+def test_opening_modules_does_not_flash_loose_widgets(app):
+    """Un control que se muestra antes de tener ventana aparece suelto un instante."""
+    shown = []
+
+    class Spy(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() == QEvent.Type.Show and isinstance(obj, QWidget) and obj.isWindow():
+                shown.append(obj.objectName() or type(obj).__name__)
+            return False
+
+    client = CatalogClient()
+    leagues = [Tournament(1, "Liga")]
+    spy = Spy()
+    app.installEventFilter(spy)
+    try:
+        players = opened(PlayersWindow(client))
+        teams = opened(TeamsWindow(client, None, leagues, 1))
+        schedule = opened(ScheduleWindow(client, None, leagues, 1))
+        with_photo = CatalogPlayer(1, "José", "Pérez", photo_url="http://x/f.webp")
+        form = PlayerFormDialog(with_photo, None, players)
+        TeamFormDialog(teams.rows[0], teams)
+        RosterDialog(teams, teams.rows[0])
+        GameFormDialog(schedule.rows[0], schedule.teams, schedule)
+    finally:
+        app.removeEventFilter(spy)
+    assert shown == []
+    assert not players.actions_button.isHidden() and schedule.actions_button.isHidden()
+    assert not form.clear_photo_button.isHidden()
 
 
 def test_site_data_is_reloaded_only_after_changes(app, monkeypatch):

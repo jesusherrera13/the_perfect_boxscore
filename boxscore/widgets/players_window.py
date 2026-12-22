@@ -19,7 +19,13 @@ from boxscore import i18n
 from boxscore.ejp_api import ApiError, CatalogPlayer, RosterEntry
 from boxscore.photos import PHOTO_UPLOAD_SIZE, photo_bytes
 from boxscore.widgets import excel_import
-from boxscore.widgets.crud_window import REMOVE_COLOR, Column, CrudWindow, active_column
+from boxscore.widgets.crud_window import (
+    REMOVE_COLOR,
+    Column,
+    CrudWindow,
+    active_column,
+    owner_column,
+)
 from boxscore.widgets.roster_panel import RosterEditDialog
 
 PHOTO_SIZE = (90, 110)
@@ -52,7 +58,8 @@ class PlayerFormDialog(RosterEditDialog):
         self.clear_photo_button = QPushButton(i18n.tr("Quitar foto"), objectName="removeSubButton")
         self.clear_photo_button.setAutoDefault(False)
         self.clear_photo_button.clicked.connect(self.clear_photo)
-        self.clear_photo_button.setVisible(bool(p.photo_url))
+        if not p.photo_url:  # sin setVisible(True): aún no tiene ventana y se abriría suelto
+            self.clear_photo_button.hide()
         side = QVBoxLayout()
         side.addWidget(self.photo_button, 0, Qt.AlignmentFlag.AlignLeft)
         side.addWidget(self.clear_photo_button, 0, Qt.AlignmentFlag.AlignLeft)
@@ -121,7 +128,7 @@ class PlayersWindow(CrudWindow):
             Column("Jugador", lambda p: p.name),
             Column("CURP", lambda p: p.curp or "—", 180),
             Column("Nacimiento", lambda p: p.birthdate or "—", 110, center=True),
-            Column("Propietario", lambda p: p.owner or "—", 170),
+            owner_column(),
             active_column(),
         ]
 

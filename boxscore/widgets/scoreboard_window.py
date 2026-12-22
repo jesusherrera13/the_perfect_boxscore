@@ -8,9 +8,9 @@ Modos:
 - "Linescore": carreras por entrada y R/H/E.
 - "Score" (default): solo R/H/E.
 - "Slim": una sola línea "VISITANTE 3 - 3 LOCAL".
-En todos, a la derecha del marcador van dos columnas: la entrada con el
-diamante de bases, y el conteo en círculos, una fila por bolas (3), strikes (2)
-y outs (2).
+En todos, arriba van el pitcher y los tres próximos bateadores, y a la derecha
+del marcador, dos columnas: la entrada con el diamante de bases, y el conteo en
+círculos, una fila por bolas (3), strikes (2) y outs (2).
 """
 from __future__ import annotations
 
@@ -28,12 +28,13 @@ from PySide6.QtWidgets import (
 )
 
 from boxscore import i18n
-from boxscore.models import INNINGS
-from boxscore.scorecard import Situation, game_situation
+from boxscore.models import INNINGS, MAX_INNINGS
+from boxscore.scorecard import Situation, current_matchup, game_situation
 from boxscore.widgets.bases import BasesWidget
 from boxscore.widgets.count_control import OUT_COLOR, Circles
 from boxscore.widgets.line_score import team_color
 from boxscore.widgets.play_editor import BALL_COLOR, STRIKE_COLOR
+from boxscore.widgets.turn_bar import TurnBar
 
 if TYPE_CHECKING:
     from boxscore.main_window import MainWindow
@@ -43,6 +44,8 @@ STACK_DIAMETER = 14
 
 LINESCORE, SCORE, SLIM = "linescore", "score", "slim"
 MODES = (LINESCORE, SCORE, SLIM)
+# Columnas: marcador ▶, equipo, entradas (con lugar para extra innings), separación, R, H, E.
+GAP_COL, TOTALS_COL = MAX_INNINGS + 2, MAX_INNINGS + 3
 
 class ScoreboardWindow(QWidget):
     """Marcador compacto en ventana propia (para OBS)."""
@@ -61,34 +64,23 @@ class ScoreboardWindow(QWidget):
         grid.setHorizontalSpacing(0)
         grid.setVerticalSpacing(0)
         self.inning_headers: list[QLabel] = []
-        # Columnas: marcador ▶, equipo, entradas 1-9, separación, R, H, E.
-        totals_col = INNINGS + 3
-        for i, text in enumerate([str(i) for i in range(1, INNINGS + 1)] + ["R", "H", "E"]):
-            lbl = self._cell(text, "sbHeader")
-            if i >= INNINGS:  # R / H / E: C / H / E en español
-                i18n.bind(lbl, text, kind="code")
-            if i < INNINGS:
-                self.inning_headers.append(lbl)
-                grid.addWidget(lbl, 0, i + 2)
-            else:
-                grid.addWidget(lbl, 0, totals_col + i - INNINGS)
+        self.innings = 0  # entradas que se ven (las agrega _set_innings)
+        for i, text in enumerate(("R", "H", "E")):  # C / H / E en español
+            grid.addWidget(i18n.bind(self._cell("", "sbHeader"), text, kind="code"),
+                           0, TOTALS_COL + i)
         self._grid = grid
-        grid.setColumnMinimumWidth(INNINGS + 2, 14)
         self.rows: dict[str, dict] = {}
         for row, key in enumerate(("away", "home"), start=1):
             marker = QLabel(objectName="sbMarker", alignment=Qt.AlignmentFlag.AlignCenter)
             marker.setFixedWidth(18)
             name = QLabel(objectName="sbTeam")
             name.setMinimumWidth(110)
-            innings = [self._cell("", "sbInning") for _ in range(INNINGS)]
             totals = [self._cell("0", "sbRuns"), self._cell("0", "sbTotal"), self._cell("0", "sbTotal")]
             grid.addWidget(marker, row, 0)
             grid.addWidget(name, row, 1)
-            for i, lbl in enumerate(innings):
-                grid.addWidget(lbl, row, i + 2)
             for i, lbl in enumerate(totals):
-                grid.addWidget(lbl, row, totals_col + i)
-            self.rows[key] = {"marker": marker, "name": name, "innings": innings, "totals": totals}
+                grid.addWidget(lbl, row, TOTALS_COL + i)
+            self.rows[key] = {"marker": marker, "name": name, "innings": [], "totals": totals}
 
         # --- Situación a la derecha de E: entrada y diamante | conteo ----------
         # Conteo como en la TV, una fila por cuenta: 3 bolas, 2 strikes, 2 outs
@@ -157,16 +149,31 @@ class ScoreboardWindow(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 6, 12, 6)
         layout.setSpacing(4)
+        self.turn_bar = TurnBar()
+        layout.addWidget(self.turn_bar, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.top)
         # "Pack": la ventana toma el tamaño justo de su contenido y no se estira.
         layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
-        self.set_mode(LINESCORE)
+        self._set_innings(INNINGS)
 
     @staticmethod
     def _cell(text: str, name: str) -> QLabel:
         lbl = QLabel(text, objectName=name, alignment=Qt.AlignmentFlag.AlignCenter)
         lbl.setFixedWidth(30)
         return lbl
+
+    def _set_innings(self, innings: int) -> None:
+        """Columnas de entrada que se ven: 9, o más con extra innings."""
+        for i in range(len(self.inning_headers), innings):
+            header = self._cell(str(i + 1), "sbHeader")
+            self.inning_headers.append(header)
+            self._grid.addWidget(header, 0, i + 2)
+            for row, key in enumerate(("away", "home"), start=1):
+                lbl = self._cell("", "sbInning")
+                self.rows[key]["innings"].append(lbl)
+                self._grid.addWidget(lbl, row, i + 2)
+        self.innings = innings
+        self.set_mode(self.mode)
 
     # ------------------------------------------------------------------ API
     def set_mode(self, mode: str) -> None:
@@ -177,12 +184,10 @@ class ScoreboardWindow(QWidget):
         slim = mode == SLIM
         self.grid_panel.setVisible(not slim)
         self.slim_panel.setVisible(slim)
-        for lbl in self.inning_headers:
-            lbl.setVisible(show)
-        for row in self.rows.values():
-            for lbl in row["innings"]:
-                lbl.setVisible(show)
-        self._grid.setColumnMinimumWidth(INNINGS + 2, 14 if show else 0)
+        for cells in (self.inning_headers, *(row["innings"] for row in self.rows.values())):
+            for i, lbl in enumerate(cells):
+                lbl.setVisible(show and i < self.innings)
+        self._grid.setColumnMinimumWidth(GAP_COL, 14 if show else 0)
         self.mode = mode
         # La ventana se encoge / crece al quitar o poner entradas.
         self.grid_panel.layout().activate()
@@ -197,6 +202,9 @@ class ScoreboardWindow(QWidget):
         for table in (main.away_table, main.home_table):
             table.stats_changed.connect(self.refresh)
             table.current_changed.connect(self.refresh)
+            table.data_changed.connect(self.refresh)  # nombres
+        for pitching in (main.away_pitching, main.home_pitching):
+            pitching.data_changed.connect(self.refresh)
         for panel in (main.away_panel, main.home_panel):
             panel.editor.balls_count.valueChanged.connect(self.refresh)
             panel.editor.strikes_count.valueChanged.connect(self.refresh)
@@ -214,6 +222,10 @@ class ScoreboardWindow(QWidget):
         if m is None:
             return
         sit = self.situation()
+        if self.innings != m.away.innings:
+            self._set_innings(m.away.innings)
+        self.turn_bar.show_matchup(
+            current_matchup(m.away, m.away_table.states, m.home, m.home_table.states))
         for key, team, table in (("away", m.away, m.away_table), ("home", m.home, m.home_table)):
             row = self.rows[key]
             line = table.line()

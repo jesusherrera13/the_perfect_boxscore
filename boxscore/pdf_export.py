@@ -34,7 +34,7 @@ from PySide6.QtGui import (
 )
 
 from boxscore import i18n
-from boxscore.models import HITS, INNINGS, ON_BASE, OTHER, OUTS, TeamGame, team_totals
+from boxscore.models import HITS, ON_BASE, OTHER, OUTS, TeamGame, team_totals
 from boxscore.scorecard import (
     CELL_INACTIVE,
     CELL_NEXT_INNING,
@@ -46,6 +46,8 @@ from boxscore.scorecard import (
     batter_line,
     cell_state,
     compute_innings,
+    last_played_inning,
+    mark_finished,
     inning_texts,
     mark_game_over,
     pinch_run_play,
@@ -93,19 +95,26 @@ class _Team:
     team: TeamGame
     states: list[InningState]
     label: str  # "Visitante" / "Local"
+    last: int   # entradas que se imprimen (las jugadas si se terminó antes)
 
 
-def export_pdf(path: str | Path, away: TeamGame, home: TeamGame, innings: bool = True) -> Path:
+def export_pdf(path: str | Path, away: TeamGame, home: TeamGame, innings: bool = True,
+               finished: bool = False) -> Path:
     """Genera el PDF en ``path`` y regresa la ruta.
 
     ``innings=False`` (Scoreboard) quita las casillas por entrada de los jugadores.
+    ``finished``: partido terminado; solo salen las entradas que se jugaron.
     """
     path = Path(path)
+    final = (last_played_inning(away, home) or None) if finished else None
     teams = [
-        _Team("away", away, compute_innings(away), i18n.tr("Visitante")),
-        _Team("home", home, compute_innings(home), i18n.tr("Local")),
+        _Team("away", away, compute_innings(away), i18n.tr("Visitante"), final or away.innings),
+        _Team("home", home, compute_innings(home), i18n.tr("Local"), final or home.innings),
     ]
-    mark_game_over(teams[0].states, teams[1].states)  # "X": el local no bateó la 9ª
+    mark_game_over(teams[0].states, teams[1].states, final)  # "X": el local no bateó la 9ª
+    if final is not None:
+        for t in teams:
+            mark_finished(t.states, final)
     writer = QPdfWriter(str(path))
     writer.setResolution(RESOLUTION)
     kind = "Scorecard" if innings else "Scoreboard"
@@ -222,7 +231,8 @@ def _draw_line_score(painter: QPainter, origin: QPointF, teams: list[_Team]) -> 
     """Marcador: equipo | 1..9 | R H E. Regresa la ``y`` final."""
     name_w, cell_w, row_h = 150, 24, 17
     x0, y = origin.x(), origin.y()
-    headers = [str(i) for i in range(1, INNINGS + 1)] + [i18n.code(h) for h in ("R", "H", "E")]
+    last = teams[0].last
+    headers = [str(i) for i in range(1, last + 1)] + [i18n.code(h) for h in ("R", "H", "E")]
     _cell_rect(painter, QRectF(x0, y, name_w, row_h), HEADER_BG)
     for i, h in enumerate(headers):
         r = QRectF(x0 + name_w + i * cell_w, y, cell_w, row_h)
@@ -235,13 +245,13 @@ def _draw_line_score(painter: QPainter, origin: QPointF, teams: list[_Team]) -> 
         _text(painter, r.adjusted(5, 0, 0, 0), _name(t), 9, True, align=Qt.AlignmentFlag.AlignLeft)
         # Vuelta al orden: suma sus columnas. "-": entrada sin jugar; "X": el
         # local ganó sin batear la baja de la 9ª.
-        values = inning_texts(t.states, "-") + [
+        values = inning_texts(t.states, "-")[:last] + [
             str(sum(s.runs for s in t.states)), str(sum(s.hits for s in t.states)), str(t.team.errors),
         ]
         for i, v in enumerate(values):
             cell = QRectF(x0 + name_w + i * cell_w, y, cell_w, row_h)
-            _cell_rect(painter, cell, TOTALS_BG if i >= INNINGS else None)
-            _text(painter, cell, v, 9, i >= INNINGS)
+            _cell_rect(painter, cell, TOTALS_BG if i >= last else None)
+            _text(painter, cell, v, 9, i >= last)
     return y + row_h
 
 
@@ -258,7 +268,7 @@ def _draw_scorecard(painter: QPainter, area: QRectF, t: _Team, innings: bool = T
     row_h = min(max_row_h, (area.height() - header_h - 2 * summary_h) / max(len(rows), 1))
     stat_widths = [COL_RATE if attr == "avg" else COL_STAT for _, attr in STATS]
     # Scoreboard: sin casillas por entrada; Scorecard: una por columna ("6 (2)").
-    n_innings = t.team.n_columns if innings else 0
+    n_innings = sum(c <= t.last for c in t.team.columns) if innings else 0
     cols = [COL_NUM, COL_NAME, COL_POS] + [COL_INNING] * n_innings + stat_widths
     if not innings or sum(cols) > area.width():
         # Scoreboard: sin las entradas la tabla queda angosta y se estira; el

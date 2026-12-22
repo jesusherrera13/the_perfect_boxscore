@@ -465,6 +465,78 @@ def test_double_play_choose_runner(app):
     assert lineup[1][0].plays[1].on_base
 
 
+def _runners_on_first_and_second(panel):
+    """1B del 1ro (llega a 2da) y 1B del 2do: corredores en 1ra y 2da."""
+    table, editor = panel.table, panel.editor
+    lineup = table.team.lineup
+    table.set_current(lineup[0][0], 1)
+    press(editor, "1B")
+    press(editor, "2da")
+    table.go(+1)
+    press(editor, "1B")
+    return table, editor, lineup
+
+
+@pytest.mark.parametrize("out_first", [True, False])
+def test_fc_out_marked_on_base_keeps_the_other_runner(app, out_first):
+    """Corredores en 1ra y 2da, rola y out el que iba a 3ra ("Out en base", antes o
+    después de capturar la bola ocupada): el de 1ra llega a 2da, no es out."""
+    panel = LineupPanel(TeamGame(name="X"))
+    panel.show()
+    table, editor, lineup = _runners_on_first_and_second(panel)
+    first, second = lineup[0][0].plays[1], lineup[1][0].plays[1]
+
+    def mark_out():
+        table.set_current(lineup[0][0], 1)
+        editor.out_on_base.click()
+
+    if out_first:
+        mark_out()
+    table.set_current(lineup[2][0], 1)
+    press(editor, "BO")
+    if not out_first:
+        mark_out()
+        table.set_current(lineup[2][0], 1)        # vuelve a la bola ocupada
+    fc = lineup[2][0].plays[1]
+    assert fc.dp_runner is None and first.out_on_base
+    table.set_current(lineup[1][0], 1)
+    assert not second.dp_out and not editor.dp_out_button.isChecked()
+    press(editor, "2da")
+    assert second.on_base and second.reached == 2
+    assert table.states[0].outs == 1 and not table.states[0].complete
+
+
+def test_fc_runner_button_is_not_a_double_play_and_can_be_undone(app):
+    """El forzado en una bola ocupada se ve como BO (no DP) y se puede quitar."""
+    panel = LineupPanel(TeamGame(name="X"))
+    panel.show()
+    table, editor, lineup = _runners_on_first_and_second(panel)
+    table.go(+1)
+    press(editor, "BO")
+    fc, second = lineup[2][0].plays[1], lineup[1][0].plays[1]
+    assert fc.dp_runner is None                   # dos corredores: se elige
+    press(editor, "1ra · Bateador 2")
+    table.set_current(lineup[1][0], 1)
+    button = editor.dp_out_button
+    assert second.dp_out and button.isChecked() and button.text() == "BO"
+    assert not editor.dp_out_row.isVisible()
+    button.click()
+    assert fc.dp_runner is None and second.on_base
+    assert button.text() == "DP" and not button.isChecked()
+
+
+def test_fc_single_runner_after_a_pickoff_is_the_out(app):
+    """El revire fue antes: el único corredor que queda es el out de la bola ocupada."""
+    panel = LineupPanel(TeamGame(name="X"))
+    panel.show()
+    table, editor, lineup = _runners_on_first_and_second(panel)
+    table.set_current(lineup[0][0], 1)
+    editor.pickoff.click()
+    table.set_current(lineup[2][0], 1)
+    press(editor, "BO")
+    assert lineup[2][0].plays[1].dp_runner == 1 and table.states[0].outs == 2
+
+
 def test_double_play_each_turn_gets_its_out(app):
     """DP 6-4 / 4-3: el corredor anota su out en su turno y el bateador el suyo."""
     from boxscore.storage import play_from_dict, play_to_dict

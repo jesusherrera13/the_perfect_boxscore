@@ -23,14 +23,18 @@ Reglas:
   abrió; outs y corredores en base pasan de una columna a la otra. Por eso las
   casillas, ``InningState`` y las funciones de abajo van por columna (el
   parámetro ``inning`` es la columna); ``InningState.inning`` es la entrada.
+- Extra innings: con las 9 entradas cerradas y empate se agregan de una en una
+  (``TeamGame.add_inning``), en los dos equipos a la vez.
+- Partido terminado antes (botón Terminar): vale hasta la última entrada con
+  jugadas; las que faltan se bloquean (``mark_finished``).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
 from boxscore.models import (
-    INNINGS,
     LINEUP_SIZE,
+    MAX_INNINGS,
     NOT_AT_BAT,
     STRIKEOUTS,
     WALKS,
@@ -64,10 +68,18 @@ class InningState:
     # El juego terminó sin esta media entrada: baja de la 9ª cuando el local ya
     # va ganando al cerrar el visitante la alta (la marca ``mark_game_over``).
     not_needed: bool = False
+    # Partido terminado con el botón Terminar (la marca ``mark_finished``).
+    game_over: bool = False
+    unplayed: bool = False           # entrada que ya no se jugó
 
     def __post_init__(self) -> None:
         if not self.column:
             self.column = self.inning
+
+    @property
+    def blocked(self) -> bool:
+        """No se juega: ya no se puede capturar en ella."""
+        return self.not_needed or self.unplayed
 
     @property
     def full(self) -> bool:
@@ -187,36 +199,76 @@ def compute_innings(team: TeamGame) -> list[InningState]:
     return states
 
 
+def _last_inning(states: list[InningState]) -> int:
+    """Última entrada del scorecard (9, o más con extra innings)."""
+    return states[-1].inning
+
+
 def runs_by_inning(states: list[InningState]) -> list[int | None]:
     """Carreras por entrada (suma sus columnas); None = la entrada no empezó."""
-    runs: list[int | None] = [None] * INNINGS
+    runs: list[int | None] = [None] * _last_inning(states)
     for st in states:
-        if st.started and 1 <= st.inning <= INNINGS:
+        if st.started:
             runs[st.inning - 1] = (runs[st.inning - 1] or 0) + st.runs
     return runs
 
 
 def home_wins_without_batting(away_states: list[InningState],
-                              home_states: list[InningState]) -> bool:
-    """El visitante ya cerró la alta de la 9ª, el local va ganando con sus
-    carreras de las 8 primeras y aún no captura nada en la baja de la 9ª: el
-    juego terminó y el local no necesita batear."""
-    if _open_inning(away_states) <= INNINGS:
+                              home_states: list[InningState],
+                              final: int | None = None) -> bool:
+    """El visitante ya cerró la alta de la última entrada, el local va ganando
+    con sus carreras de las anteriores y aún no captura nada en la baja: el
+    juego terminó y el local no necesita batear. ``final``: última entrada
+    jugada de un partido terminado antes (None = las del scorecard)."""
+    last = final or _last_inning(home_states)
+    if not all(st.complete for st in away_states if st.inning <= last):
         return False
-    if any(st.started for st in home_states if st.inning == INNINGS):
+    if any(st.started for st in home_states if st.inning == last):
         return False
     away = sum(st.runs for st in away_states)
-    home = sum(st.runs for st in home_states if st.inning < INNINGS)
+    home = sum(st.runs for st in home_states if st.inning < last)
     return home > away
 
 
-def mark_game_over(away_states: list[InningState], home_states: list[InningState]) -> bool:
-    """Marca la baja de la 9ª como no necesaria (``not_needed``) si el local
-    ganó sin batearla. Regresa True si la marcó."""
-    skip = home_wins_without_batting(away_states, home_states)
+def mark_game_over(away_states: list[InningState], home_states: list[InningState],
+                   final: int | None = None) -> bool:
+    """Marca la baja de la última entrada como no necesaria (``not_needed``) si
+    el local ganó sin batearla. Regresa True si la marcó."""
+    skip = home_wins_without_batting(away_states, home_states, final)
+    last = final or _last_inning(home_states)
     for st in home_states:
-        st.not_needed = skip and st.inning == INNINGS
+        st.not_needed = skip and st.inning == last
     return skip
+
+
+def last_played_inning(*teams: TeamGame) -> int:
+    """Última entrada con jugadas de cualquiera de los equipos (0 = ninguna)."""
+    return max((team.inning_of(c) for team in teams for b in team.batters()
+                for c, p in b.plays.items() if p.is_set and c <= team.n_columns), default=0)
+
+
+def mark_finished(states: list[InningState], final: int) -> None:
+    """Partido terminado con ``final`` entradas jugadas: ya no hay turno
+    pendiente y lo que no se jugó se bloquea."""
+    for st in states:
+        st.game_over = True
+        st.unplayed = not st.not_needed and (
+            st.inning > final or (st.inning == final and not st.started))
+
+
+def extra_inning_problem(away_states: list[InningState],
+                         home_states: list[InningState]) -> tuple[str, int]:
+    """Por qué no se puede agregar un extra inning: ("" = sí se puede,
+    entradas del partido). Tienen que estar cerradas todas las entradas de los
+    dos equipos y el marcador empatado."""
+    last = _last_inning(away_states)
+    if last >= MAX_INNINGS:
+        return "El partido ya tiene el máximo de {n} entradas.", last
+    if not all(st.complete for st in [*away_states, *home_states]):
+        return "Primero captura completas las {n} entradas de los dos equipos.", last
+    if sum(st.runs for st in away_states) != sum(st.runs for st in home_states):
+        return "Sólo hay extra innings si el marcador está empatado.", last
+    return "", last
 
 
 def inning_texts(states: list[InningState], blank: str = "") -> list[str]:
@@ -224,7 +276,7 @@ def inning_texts(states: list[InningState], blank: str = "") -> list[str]:
     empezó o "X" si el local ganó sin batear la baja de la 9ª."""
     texts = [blank if r is None else str(r) for r in runs_by_inning(states)]
     for st in states:
-        if st.not_needed and 1 <= st.inning <= INNINGS:
+        if st.not_needed:
             texts[st.inning - 1] = "X"
     return texts
 
@@ -280,12 +332,12 @@ def cell_state(team: TeamGame, states: list[InningState], batter: Batter, slot: 
     if play is not None and play.is_set:
         return CELL_PLAYED
     state = states[inning - 1]
-    if state.not_needed:
+    if state.blocked:
         return CELL_NOT_NEEDED
     if state.complete and slot not in state.batted:
         following = states[inning] if inning < len(states) else None
-        if slot == state.next_leadoff and state.inning < INNINGS \
-                and not (following is not None and following.not_needed):
+        if slot == state.next_leadoff and state.inning < _last_inning(states) \
+                and not (following is not None and following.blocked):
             return CELL_NEXT_INNING
         return CELL_SKIPPED
     return CELL_EMPTY
@@ -309,8 +361,8 @@ def next_cell(states: list[InningState], slot: int, inning: int) -> tuple[int, i
         return None
     if state.complete and (slot == state.third_out_slot or slot not in state.batted):
         column = _next_inning_column(states, inning)
-        if column is not None and states[column - 1].not_needed:
-            return None  # el juego terminó: el local no batea la 9ª
+        if column is not None and states[column - 1].blocked:
+            return None  # el juego terminó: esa entrada no se juega
         if column is not None and state.next_leadoff is not None:
             return state.next_leadoff, column
         return None
@@ -325,7 +377,7 @@ def pending_cell(states: list[InningState]) -> tuple[int, int] | None:
     for state in states:
         if state.complete or state.full:  # full: sigue en la columna siguiente
             continue
-        if state.not_needed:  # el local ganó sin batear la 9ª
+        if state.blocked or state.game_over:  # el juego ya terminó
             return None
         if state.leadoff is None or state.next_to_bat is None:
             return None
@@ -360,11 +412,11 @@ class Situation:
 
 def _open_state(states: list[InningState]) -> InningState | None:
     """Columna en juego: la primera de una entrada sin cerrar (si ya batearon
-    los 9, la de la vuelta al orden). None si ya cerró las 9."""
+    los 9, la de la vuelta al orden). None si ya cerró todas."""
     for i, state in enumerate(states):
         if state.complete:
             continue
-        if state.not_needed:  # el local ganó sin batear la 9ª: juego terminado
+        if state.blocked or state.game_over:  # juego terminado
             return None
         if state.full and i + 1 < len(states) and states[i + 1].inning == state.inning:
             continue
@@ -373,9 +425,9 @@ def _open_state(states: list[InningState]) -> InningState | None:
 
 
 def _open_inning(states: list[InningState]) -> int:
-    """Primera entrada sin cerrar (INNINGS + 1 si ya cerró las 9)."""
+    """Primera entrada sin cerrar (la última + 1 si ya las cerró todas)."""
     state = _open_state(states)
-    return state.inning if state is not None else INNINGS + 1
+    return state.inning if state is not None else _last_inning(states) + 1
 
 
 def batting_turn(away_states: list[InningState],
@@ -386,9 +438,9 @@ def batting_turn(away_states: list[InningState],
     local; si no, batea el local (baja).
     """
     a, h = _open_inning(away_states), _open_inning(home_states)
-    if a <= h and a <= INNINGS:
+    if a <= h and a <= _last_inning(away_states):
         return "away", a
-    if h <= INNINGS:
+    if h <= _last_inning(home_states):
         return "home", h
     return None
 
@@ -410,6 +462,37 @@ def game_situation(away: TeamGame, away_states: list[InningState],
     if state.next_to_bat is not None:
         bases = frozenset(runners_on_base(team, states, state.next_to_bat, state.column))
     return Situation(key, inning, state.outs, bases)
+
+
+@dataclass
+class Matchup:
+    """Quién lanza y los tres que siguen al bat."""
+
+    pitcher: Pitcher | None
+    batters: list[tuple[int, Batter]]  # (turno, bateador): en turno, en espera y en dugout
+
+
+def current_matchup(away: TeamGame, away_states: list[InningState],
+                    home: TeamGame, home_states: list[InningState]) -> Matchup | None:
+    """Lanzador en la loma y próximos tres bateadores (None = el juego terminó
+    o no se sabe a quién le toca)."""
+    sit = game_situation(away, away_states, home, home_states)
+    if sit is None:
+        return None
+    team, states, rival = ((away, away_states, home) if sit.batting == "away"
+                           else (home, home_states, away))
+    state = _open_state(states)
+    if state.next_to_bat is None:
+        return None
+    batters = []
+    for k in range(3):
+        slot = (state.next_to_bat + k) % LINEUP_SIZE
+        batter = team.active_batter(slot, state.column)
+        play = _slot_play(team, slot, state.column)
+        if play is not None:  # ya bateó en la entrada: si le corrieron, sigue el emergente
+            batter = team.pinch_runner_of(slot, play) or batter
+        batters.append((slot, batter))
+    return Matchup(pitcher_at(rival.pitchers, sit.inning, sit.outs), batters)
 
 
 # ------------------------------------------------------------ base por bolas
@@ -439,6 +522,20 @@ def dp_candidates(team: TeamGame, states: list[InningState], slot: int,
         else:
             found.pop(s, None)  # su turno anterior (vuelta al orden) ya no cuenta
     return found
+
+
+def fc_out_already_marked(team: TeamGame, states: list[InningState], slot: int,
+                          inning: int) -> bool:
+    """El out de la bola ocupada de ``slot`` ya está en el turno del corredor: se
+    marcó "Out en base" (sin revire ni pisa y corre, que son otra jugada) y no es
+    el de otra bola ocupada anterior."""
+    marked = False
+    for _, _, play in inning_sequence(team, states, slot, inning):
+        if play.result == "FC" and play.dp_runner is None:
+            marked = False  # ese out fue el de esta otra bola ocupada
+        if play.out_on_base and not play.picked_off and not play.tag_out_notation:
+            marked = True
+    return marked
 
 
 def last_played_cell(states: list[InningState]) -> tuple[int, int] | None:

@@ -29,6 +29,7 @@ from boxscore.widgets.bases import BasesWidget
 from boxscore.widgets.count_control import OUT_COLOR, Circles
 from boxscore.widgets.icons import make_icon
 from boxscore.widgets.play_editor import BALL_COLOR, STRIKE_COLOR
+from boxscore.widgets.turn_bar import TurnBar
 from boxscore.widgets.uppercase import cap_name
 
 # Conteo apilado, como en la TV.
@@ -220,10 +221,13 @@ class LineScoreHeader(QFrame):
         layout.setContentsMargins(8, 4, 8, 6)  # padding mínimo del recuadro
         layout.setHorizontalSpacing(24)
         layout.setVerticalSpacing(4)
-        layout.addLayout(grid, 0, 0)
-        layout.addWidget(self._divider, 0, 1)
-        layout.addLayout(controls, 0, 2)
-        layout.setColumnStretch(3, 1)
+        layout.addLayout(grid, 1, 0)
+        layout.addWidget(self._divider, 1, 1)
+        layout.addLayout(controls, 1, 2)
+        # Pitcher y próximos bateadores: a la derecha; en la vista compacta, arriba.
+        self.turn_bar = TurnBar(self)
+        layout.addWidget(self.turn_bar, 1, 3)  # set_compact la acomoda
+        layout.setColumnStretch(4, 1)
 
     # ------------------------------------------------------------------ API
     def set_team_name(self, key: str, name: str) -> None:
@@ -261,10 +265,14 @@ class LineScoreHeader(QFrame):
         """Vista compacta: los botones (OBS, PDF, nuevo juego) en una fila
         debajo del marcador; completa: a la derecha."""
         self._layout.removeItem(self._controls)
+        self._layout.removeWidget(self.turn_bar)
+        left = Qt.AlignmentFlag.AlignLeft
         if compact:
-            self._layout.addLayout(self._controls, 1, 0)
+            self._layout.addWidget(self.turn_bar, 0, 0, left)
+            self._layout.addLayout(self._controls, 2, 0)
         else:
-            self._layout.addLayout(self._controls, 0, 2)
+            self._layout.addWidget(self.turn_bar, 1, 3, left | Qt.AlignmentFlag.AlignVCenter)
+            self._layout.addLayout(self._controls, 1, 2)
         self._divider.setVisible(not compact)
 
     def add_view_button(self, button: QPushButton) -> None:

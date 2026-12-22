@@ -32,6 +32,7 @@ from boxscore.widgets.crud_window import (
     FormDialog,
     active_column,
     normalize,
+    owner_column,
 )
 from boxscore.widgets.icons import make_icon
 from boxscore.widgets.roster_panel import RosterPanel
@@ -240,7 +241,7 @@ class TeamsWindow(CrudWindow):
             Column("Equipo", lambda t: t.name),
             Column("Nombre corto", lambda t: t.short_name or "—", 170),
             Column("Abreviación", lambda t: t.abbreviation or "—", 110, center=True),
-            Column("Propietario", lambda t: t.owner or "—", 170),
+            owner_column(),
             active_column(),
         ]
 

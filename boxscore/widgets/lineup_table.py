@@ -62,7 +62,9 @@ from boxscore.scorecard import (
     compute_innings,
     dp_batter_for,
     dp_candidates,
+    fc_out_already_marked,
     inning_texts,
+    mark_finished,
     mark_game_over,
     next_cell,
     pinch_run_play,
@@ -95,6 +97,8 @@ NAME_COL_WIDTH = 220  # nombre + botón Game Stats
 SLIM_NAME_COL_WIDTH = 185  # vista compacta: sin botón Game Stats, más angosta
 POS_COL_WIDTH = 50   # combo de 2 caracteres ("SS", "LF") + flecha
 INNING_COL_WIDTH = 80
+# Con muchas entradas (extra innings) se angostan para no salirse de la pantalla.
+INNINGS_MAX_WIDTH, INNING_COL_MIN = 11 * INNING_COL_WIDTH, 60
 STAT_COL_WIDTH = 40
 RATE_COL_WIDTH = 50  # AVG: ".333" / "1.000"
 ROW_HEIGHT = 30
@@ -126,7 +130,8 @@ COLORS = {
 }
 # Casillas rayadas (no se usan).
 HATCHED = (CELL_SKIPPED, CELL_INACTIVE, CELL_NOT_NEEDED)
-GAME_OVER_TIP = "El juego terminó: el local ya va ganando y no batea la baja de la 9ª"
+GAME_OVER_TIP = "El juego terminó: el local ya va ganando y no batea la baja de la última entrada"
+UNPLAYED_TIP = "El partido se dio por terminado antes de esta entrada"
 
 
 def stat_text(line: BatterLine, attr: str) -> str:
@@ -193,6 +198,8 @@ class LineupTable(QTableWidget):
         # Solo en la tabla del local: entradas del visitante, para saber si el
         # juego terminó sin la baja de la 9ª (el local ya va ganando).
         self.rival_states: Callable[[], list[InningState]] | None = None
+        # Partido terminado (botón Terminar): última entrada jugada; None = sigue.
+        self.final_inning: Callable[[], int | None] | None = None
         # Roster del equipo (eljuegoperfecto.com): se ofrece al escribir el nombre.
         self.roster: list[RosterPlayer] = []
 
@@ -253,9 +260,10 @@ class LineupTable(QTableWidget):
         for i, (h, _) in enumerate(STATS):
             self.horizontalHeaderItem(FIRST_STAT_COL + i).setToolTip(i18n.stat_name(h))
         header = self.horizontalHeader()
+        width = min(INNING_COL_WIDTH, max(INNING_COL_MIN, INNINGS_MAX_WIDTH // n))
         for c in range(1, n + 1):
             col = FIRST_INNING_COL + c - 1
-            header.resizeSection(col, INNING_COL_WIDTH)
+            header.resizeSection(col, width)
             self.setItemDelegateForColumn(col, self._diamond_delegate)
             if self.team.is_continuation(c):
                 inning = self.team.inning_of(c)
@@ -548,9 +556,24 @@ class LineupTable(QTableWidget):
 
     def _compute_states(self) -> list[InningState]:
         states = compute_innings(self.team)
+        final = self.final_inning() if self.final_inning is not None else None
         if self.rival_states is not None:
-            mark_game_over(self.rival_states(), states)
+            mark_game_over(self.rival_states(), states, final)
+        if final is not None:
+            mark_finished(states, final)
         return states
+
+    def innings_changed(self) -> None:
+        """Se agregó o quitó un extra inning (ya aplicado en ``team``): rehace
+        las columnas. Lo quitado no se puede deshacer."""
+        if self._current is not None and self._current[1] > self.team.n_columns:
+            self._current = None
+        if self._plays_snapshot[-1][2][-1] > self.team.innings:
+            self._undo.clear()
+            self._redo.clear()
+        self._plays_snapshot = self._snapshot_plays()
+        self.rebuild()
+        self._apply_slim()
 
     def _fix_continuations(self) -> bool:
         """Vuelta al orden: si en una entrada batearon los 9 sin 3 outs, agrega
@@ -692,7 +715,7 @@ class LineupTable(QTableWidget):
             CELL_NEXT_INNING: f"Se terminó la entrada; abre la entrada {self.states[inning - 1].inning + 1}",
             CELL_SKIPPED: "Se terminó la entrada antes de su turno",
             CELL_INACTIVE: "No estaba en el juego en esta entrada",
-            CELL_NOT_NEEDED: GAME_OVER_TIP,
+            CELL_NOT_NEEDED: UNPLAYED_TIP if self.states[inning - 1].unplayed else GAME_OVER_TIP,
         }
         item.setToolTip(tips.get(state, detail))
         item.setData(DIAMOND_ROLE, diamond)
@@ -739,12 +762,12 @@ class LineupTable(QTableWidget):
 
     def capture_lock(self) -> str:
         """Captura libre: solo se bloquea la baja de la 9ª cuando el local ganó
-        sin batearla (antes se esperaba a que terminara la media entrada del
+        sin batearla y las entradas que no se jugaron de un partido terminado (antes se esperaba a que terminara la media entrada del
         otro equipo). "" = se puede capturar."""
         cur = self.current()
-        if cur is not None and self.states[cur[2] - 1].not_needed:
-            return GAME_OVER_TIP
-        return ""
+        if cur is None or not self.states[cur[2] - 1].blocked:
+            return ""
+        return UNPLAYED_TIP if self.states[cur[2] - 1].unplayed else GAME_OVER_TIP
 
     def current_pending(self) -> bool:
         """La casilla activa se puede capturar pero aún no tiene jugada válida."""
@@ -961,6 +984,8 @@ class LineupTable(QTableWidget):
     def _restore(self, snapshot: list, current: tuple[Batter, int] | None) -> None:
         saved = {id(b): (entered, plays) for b, entered, plays in snapshot if b is not None}
         columns = next((c for b, _, c in snapshot if b is None), None)
+        if columns is not None:  # los extra innings no se deshacen: los tienen los dos equipos
+            columns = columns + list(range(columns[-1] + 1, self.team.innings + 1))
         columns_changed = columns is not None and columns != self.team.columns
         if columns_changed:
             self.team.columns = list(columns)
@@ -1027,11 +1052,15 @@ class LineupTable(QTableWidget):
         QTimer.singleShot(0, self.play_changed)
 
 
-PLAY_GAP = 12  # px mínimos entre Quitar y los botones de la jugada
+PLAY_GAP = 12  # px mínimos entre − Extra y los botones de la jugada
 
 
 class LineupPanel(QWidget):
     """Captura de jugada + barra de acciones + scorecard del lineup."""
+
+    # Extra innings: van en los dos equipos, así que los aplica la ventana principal.
+    add_inning_requested = Signal()
+    remove_inning_requested = Signal()
 
     def __init__(self, team: TeamGame, embed_editor: bool = True,
                  parent: QWidget | None = None):
@@ -1047,6 +1076,8 @@ class LineupPanel(QWidget):
         self.add_button = self._button("swap", "Agregar un sustituto en este turno (entra / sale)")
         self.remove_button = self._button("remove", "Quitar el sustituto seleccionado", REMOVE_COLOR)
         self.remove_button.setObjectName("removeSubButton")
+        self.add_inning_button = self._extra_button("+ Extra", self.add_inning_requested)
+        self.remove_inning_button = self._extra_button("− Extra", self.remove_inning_requested)
         # Vista compacta: solo la entrada en juego en el scorecard; ◀ ▶ entre las jugadas.
         # Solo icono: el de la vista a la que se cambia (→|← compacta, ←|→ completa).
         self.slim_button = self._button("compact", COMPACT_TIP)
@@ -1080,7 +1111,8 @@ class LineupPanel(QWidget):
         self.add_button.clicked.connect(self.table.add_sub_to_selected)
         self.remove_button.clicked.connect(self.table.remove_selected)
 
-        # Barra: Vista compacta · Subir · Bajar · Sustituto (entra/sale) · Quitar y,
+        # Barra: Vista compacta · Subir · Bajar · Sustituto (entra/sale) · Quitar ·
+        # + Extra · − Extra (innings) y,
         # encima de la captura, Anterior · Siguiente · Limpiar · Deshacer · Rehacer.
         # Los botones de la jugada y ◀ ▶ van en sus propios widgets.
         self.embed_editor = embed_editor
@@ -1104,7 +1136,8 @@ class LineupPanel(QWidget):
         bar.setSpacing(6)
         bar.addWidget(self.slim_button)
         bar.addSpacing(12)
-        for btn in (self.up_button, self.down_button, self.add_button, self.remove_button):
+        for btn in (self.up_button, self.down_button, self.add_button, self.remove_button,
+                    self.add_inning_button, self.remove_inning_button):
             bar.addWidget(btn)
         # Hueco que deja los botones de la jugada justo encima de la captura
         # (_align_play_buttons); sin la captura junto a la tabla queda en 12 px.
@@ -1179,7 +1212,7 @@ class LineupPanel(QWidget):
         self._refresh_stats()
         self._refresh_editor()
         self._refresh_slim()
-        for widget in (self.editor, self.table, self.remove_button):
+        for widget in (self.editor, self.table, self.remove_inning_button):
             widget.installEventFilter(self)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
@@ -1198,7 +1231,7 @@ class LineupPanel(QWidget):
         if (self.play_buttons.parent() is self and self.editor.parent() is self
                 and self.editor.isVisible()):
             # El layout no pone espaciado junto al hueco: solo uno, antes de los botones.
-            start = self.remove_button.geometry().right() + 1 + self._bar.spacing()
+            start = self.remove_inning_button.geometry().right() + 1 + self._bar.spacing()
             gap = max(PLAY_GAP, self.editor.geometry().x() - start)
         if self._play_gap.sizeHint().width() != gap:
             self._play_gap.changeSize(gap, 0, QSizePolicy.Policy.Fixed,
@@ -1208,7 +1241,7 @@ class LineupPanel(QWidget):
     def dock_play_buttons(self) -> None:
         """Regresa los botones de la jugada a la barra (encima de la captura);
         para sacarlos basta con agregarlos a otro layout."""
-        self._bar.insertWidget(self._bar.indexOf(self.remove_button) + 2, self.play_buttons)
+        self._bar.insertWidget(self._bar.indexOf(self.remove_inning_button) + 2, self.play_buttons)
         self.play_buttons.show()
         self._align_play_buttons()
 
@@ -1226,6 +1259,24 @@ class LineupPanel(QWidget):
         btn.setIconSize(QSize(13, 13))
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         return btn
+
+    @staticmethod
+    def _extra_button(text: str, requested) -> QPushButton:
+        btn = i18n.bind(QPushButton(objectName="lineupAction"), text)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Con texto sería más alto que los de icono y descuadraría la fila.
+        btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Ignored)
+        btn.setEnabled(False)
+        btn.clicked.connect(lambda *_: requested.emit())
+        return btn
+
+    def set_extra_innings(self, add_problem: str, add_tip: str, remove_tip: str,
+                          can_remove: bool) -> None:
+        """Habilita + / − Extra; si no se puede agregar, el tooltip dice por qué."""
+        self.add_inning_button.setEnabled(not add_problem)
+        self.add_inning_button.setToolTip(add_problem or add_tip)
+        self.remove_inning_button.setEnabled(can_remove)
+        self.remove_inning_button.setToolTip(remove_tip)
 
     def take_slim_button(self) -> QPushButton:
         """Saca de la barra el botón de vista compacta / completa (con su espacio)
@@ -1311,7 +1362,8 @@ class LineupPanel(QWidget):
 
     def _on_dp_out_toggled(self, checked: bool) -> None:
         """Botón DP en el turno del corredor: lo enlaza (o desenlaza) como el
-        otro out del DP del bateador posterior."""
+        otro out del DP del bateador posterior. Si fue el forzado en una bola
+        ocupada, al apagarlo deja de ser el out de esa jugada."""
         cur = self.table.current()
         if cur is None:
             return
@@ -1323,13 +1375,14 @@ class LineupPanel(QWidget):
                 dp_slot, column = found
                 team.active_batter(dp_slot, column).play(column).dp_runner = slot
         else:
-            # El DP pudo ser en esta columna o, en una vuelta al orden, en la siguiente.
+            # El DP (o la bola ocupada) pudo ser en esta columna o, en una vuelta al orden, en la siguiente.
             columns = [st.column for st in states[inning - 1:]
                        if st.inning == states[inning - 1].inning]
             for column in columns:
                 for s in range(LINEUP_SIZE):
                     play = team.active_batter(s, column).plays.get(column)
-                    if play is not None and play.result == "DP" and play.dp_runner == slot:
+                    if (play is not None and play.result in RUNNER_OUT_RESULTS
+                            and play.dp_runner == slot):
                         play.dp_runner = None
         self.table.play_changed()
 
@@ -1362,7 +1415,11 @@ class LineupPanel(QWidget):
         if play.result in RUNNER_OUT_RESULTS:
             team = self.table.team
             candidates = dp_candidates(team, self.table.states, slot, inning)
-            if play.dp_runner is None and len(candidates) == 1:
+            # En un FC con el corredor ya marcado "Out en base", ese fue el out: el que
+            # queda en base no se toca.
+            marked = play.result == "FC" and fc_out_already_marked(
+                team, self.table.states, slot, inning)
+            if play.dp_runner is None and len(candidates) == 1 and not marked:
                 # Un solo corredor en base: él fue el otro out (o el forzado en el FC).
                 play.dp_runner = next(iter(candidates))
                 self.table.play_changed(merge=True)  # vuelve a llamar a _refresh_editor

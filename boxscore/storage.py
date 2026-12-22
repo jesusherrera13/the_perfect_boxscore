@@ -13,7 +13,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from boxscore.models import INNINGS, Batter, PlateAppearance, Pitcher, TeamGame
+from boxscore.models import INNINGS, MAX_INNINGS, Batter, PlateAppearance, Pitcher, TeamGame
 
 FORMAT_VERSION = 1
 APP_DIR_NAME = "PerfectBoxscore"
@@ -212,12 +212,14 @@ def team_from_dict(data: dict, default_name: str) -> TeamGame:
 
 def _columns_from(value) -> list[int] | None:
     """Columnas guardadas si son válidas (las entradas 1..9 en orden, cada una
-    una o más veces); None = las de omisión (partidos de antes: una por entrada)."""
+    una o más veces, y los extra innings que haya); None = las de omisión (partidos de antes: una por entrada)."""
     try:
         columns = [int(c) for c in value]
     except (TypeError, ValueError):
         return None
-    if sorted(set(columns)) != list(range(1, INNINGS + 1)) or columns != sorted(columns):
+    last = max(columns, default=0)
+    if (not INNINGS <= last <= MAX_INNINGS or sorted(set(columns)) != list(range(1, last + 1))
+            or columns != sorted(columns)):
         return None
     return columns
 
@@ -251,6 +253,9 @@ class SavedGame:
     tournament_id: int | None = None
     # Idioma de las etiquetas y de la nomenclatura ("es" / "en").
     language: str = "es"
+    # Botón Terminar: True = terminado, False = se reanudó (falta avisar al
+    # sitio), None = no se ha tocado (el sitio decide el estado).
+    finished: bool | None = None
 
 
 def current_cell(team: TeamGame, batter: Batter | None, inning: int) -> CurrentCell | None:
@@ -270,6 +275,7 @@ def game_to_dict(game: SavedGame) -> dict:
         "game_id": game.game_id,
         "tournament_id": game.tournament_id,
         "language": game.language,
+        "finished": game.finished,
         "away": team_to_dict(game.away),
         "home": team_to_dict(game.home),
         "current": {
@@ -294,6 +300,7 @@ def game_from_dict(data: dict) -> SavedGame:
         game_id=_opt_int(data.get("game_id")),
         tournament_id=_opt_int(data.get("tournament_id")),
         language=data.get("language") if data.get("language") in ("es", "en") else "es",
+        finished=data.get("finished") if isinstance(data.get("finished"), bool) else None,
     )
 
 
